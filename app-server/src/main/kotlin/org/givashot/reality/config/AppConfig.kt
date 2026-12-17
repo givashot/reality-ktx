@@ -3,7 +3,6 @@ package org.givashot.reality.config
 import ch.qos.logback.classic.LoggerContext
 import ch.qos.logback.classic.joran.JoranConfigurator
 import ch.qos.logback.core.status.Status
-import com.sksamuel.hoplite.ConfigAlias
 import com.sksamuel.hoplite.ConfigLoaderBuilder
 import com.sksamuel.hoplite.ExperimentalHoplite
 import com.sksamuel.hoplite.addResourceSource
@@ -23,40 +22,6 @@ data class AppConfig(
             val active: String,
         )
     }
-}
-
-data class LoggingConfig(
-    val config: String,
-    val files: LoggingFiles? = null,
-) {
-    data class LoggingFiles(
-        val path: String,
-    )
-}
-
-data class ServerConfig(
-    val port: Int,
-    val reality: RealityConfig,
-)
-
-data class RealityConfig(
-    @ConfigAlias("private-key")
-    val privateKey: String,
-    @ConfigAlias("short-ids")
-    val shortIds: List<String>,
-    @ConfigAlias("acceptable-snis")
-    val acceptableSnis: List<String>,
-    @ConfigAlias("fallback-dest")
-    val fallbackDest: FallbackDest,
-    @ConfigAlias("allowed-clock-skew-seconds")
-    val allowedClockSkewSeconds: Int
-) {
-
-    data class FallbackDest(
-        val host: String,
-        val port: Int
-    )
-
 }
 
 @OptIn(ExperimentalHoplite::class)
@@ -88,7 +53,7 @@ fun configureLogging(config: AppConfig) {
     val configurationResource = "/" + location.removePrefix("classpath:").removePrefix("/")
     val configurationUrl = AppConfig::class.java.getResource(configurationResource)
         ?: error("Logging configuration resource not found: $configurationResource")
-    val logPath = config.logging.files?.path
+    val logPath = config.logging.path
     val loggerContext = LoggerFactory.getILoggerFactory() as? LoggerContext
         ?: error("Logback is required to configure application logging")
     loggerContext.reset()

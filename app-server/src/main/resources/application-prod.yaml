@@ -5,13 +5,27 @@ server:
     private-key: "yKS-FR9h3VME_eC3OGQMwX2FAHMenKGl18PjisAPFVU"
     short-ids: [ "98653321" ]
     acceptable-snis: [ "httpbin.org", "www.httpbin.org" ]
-    fallback-dest:
-      host: "httpbin.org"
-      port: 443
     allowed-clock-skew-seconds: 60
+  fallback-dest:
+    host: "httpbin.org"
+    port: 443
+  buffer:
+    fallback:
+      netty-write-low-buffer-mark: 4096
+      netty-write-high-buffer-mark: 16384
+      relay-read-low-buffer-mark: 4096
+      relay-read-hign-buffer-mark: 16384
+      # 4 MiB
+      relay-global-max-read-buffer-size: 4194306
+    proxy:
+      netty-write-low-buffer-mark: 32768
+      netty-write-high-buffer-mark: 262144
+      relay-read-low-buffer-mark: 393216
+      relay-read-hign-buffer-mark: 2097152
+      # 256 MiB
+      relay-global-max-read-buffer-size: 268435456
 
 # 日志
 logging:
   config: classpath:logback-config-test&prod.xml
-  files:
-    path: '/home/ec2-user/reality/logs/'
+  path: '/home/ec2-user/reality/logs/'

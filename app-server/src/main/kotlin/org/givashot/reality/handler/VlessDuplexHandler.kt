@@ -9,9 +9,11 @@ import io.netty.util.ReferenceCountUtil
 import org.givashot.reality.CONNECTION_NUM_KEY
 import org.givashot.reality.buffer.NettyTlsByteBufAllocator
 import org.givashot.reality.buffer.transferToByteBuf
+import org.givashot.reality.ext.shortenLogHost
+import org.givashot.reality.relay.RelayUpstreamInboundHandler
 import org.givashot.reality.relay.TcpRelaySession
+import org.givashot.reality.relay.TcpRelaySessionFactory
 import org.givashot.reality.relay.UpstreamChannelConnector
-import org.givashot.reality.relay.UpstreamChannelHandler
 import org.givashot.tunnel.vless.*
 import org.givashot.tunnel.vless.vision.VisionFrameCodec
 import org.givashot.tunnel.vless.vision.VisionPaddingPolicy
@@ -28,18 +30,17 @@ import org.slf4j.LoggerFactory
  * is bypassed through [TlsOuterEncryptionBypass], which therefore must be provided by a handler earlier in the pipeline.
  */
 class VlessDuplexHandler(
+    private val tlsOuterBypass: TlsOuterEncryptionBypass,
+    private val relaySessionFactory: TcpRelaySessionFactory,
     private val connectTimeoutMillis: Int = DEFAULT_CONNECT_TIMEOUT_MILLIS,
-    private val maxPendingBytesPerDirection: Long = DEFAULT_MAX_PENDING_BYTES,
     private val flowPolicy: VlessFlowPolicy = VlessFlowPolicy(),
-    private val visionPaddingPolicy: VisionPaddingPolicy = VisionPaddingPolicy.DEFAULT,
-    private val tlsOuterBypass: TlsOuterEncryptionBypass
+    private val visionPaddingPolicy: VisionPaddingPolicy = VisionPaddingPolicy()
 ) : ChannelDuplexHandler() {
 
     companion object {
         private const val DEFAULT_CONNECT_TIMEOUT_MILLIS = 5000
-        private const val DEFAULT_MAX_PENDING_BYTES = 1L shl 20
 
-        val TARGET_KEY: AttributeKey<String> = AttributeKey.valueOf("TARGET_KEY")
+        val LOG_TARGET_KEY: AttributeKey<String> = AttributeKey.valueOf("LOG_TARGET_KEY")
     }
 
     private enum class Phase { WaitingHeader, Relaying, Closed }
@@ -57,7 +58,7 @@ class VlessDuplexHandler(
     private lateinit var allocator: NettyTlsByteBufAllocator
 
     override fun handlerAdded(ctx: ChannelHandlerContext) {
-        logger = LoggerFactory.getLogger("VlessHandler#${ctx.channel().attr(CONNECTION_NUM_KEY).get()}")
+        logger = LoggerFactory.getLogger("#${ctx.channel().attr(CONNECTION_NUM_KEY).get()}#VlessHandler")
         allocator = NettyTlsByteBufAllocator(ctx.alloc())
     }
 
@@ -96,18 +97,17 @@ class VlessDuplexHandler(
     }
 
     override fun exceptionCaught(ctx: ChannelHandlerContext, cause: Throwable) {
-        logger.error("Exception caught called with cause.msg: ${cause.message}", cause)
+        logger.error("exception caught called with msg: ${cause.message}", cause)
         val relay = relaySession
         if (relay == null) {
-            logger.warn("VLESS connection failed before relay started", cause)
+            logger.warn("vless connection failed before relay started", cause)
             ctx.close()
         } else {
-            relay.failed("VLESS relay failed", cause)
+            relay.failed("exception caught in vless handler", cause)
         }
     }
 
     override fun channelInactive(ctx: ChannelHandlerContext) {
-        logger.info("channelInactive called")
         phase = Phase.Closed
         releaseHeaderBuffer()
         connectFuture?.takeIf { it.isCancellable }?.cancel(false)
@@ -162,7 +162,7 @@ class VlessDuplexHandler(
         val result = try {
             VlessRequestParser.parse(headBuf.nioBuffer())
         } catch (ex: Exception) {
-            rejectHeader(ctx, "invalid VLESS request: ${ex.message}")
+            rejectHeader(ctx, ex.message.toString())
             return
         }
 
@@ -171,10 +171,11 @@ class VlessDuplexHandler(
 
             is VlessParseResult.Complete -> {
                 val vlessHeader = result.header
-                val target = "${vlessHeader.host}:${vlessHeader.port}"
-                ctx.channel().attr(TARGET_KEY).set(target)
-                logger = LoggerFactory.getLogger("VlessHandler#${ctx.channel().attr(CONNECTION_NUM_KEY).get()}#$target")
-                logger.info("vless parse received: $result")
+                val logTarget = "${vlessHeader.host.shortenLogHost()}:${vlessHeader.port}"
+                ctx.channel().attr(LOG_TARGET_KEY).set(logTarget)
+                val logTagPrefix = "#${ctx.channel().attr(CONNECTION_NUM_KEY).get()}#$logTarget"
+                logger = LoggerFactory.getLogger("${logTagPrefix}#VlessHandler")
+                logger.info("vless header parsed: $result")
                 val rejection = flowPolicy.check(vlessHeader)
                 if (rejection != null) {
                     rejectHeader(ctx, rejection)
@@ -186,7 +187,7 @@ class VlessDuplexHandler(
                     headBuf.readableBytes() - result.consumed,
                 )
                 try {
-                    startRelay(ctx, vlessHeader, initialPayload)
+                    startRelay(logTagPrefix, ctx, vlessHeader, initialPayload)
                 } finally {
                     releaseHeaderBuffer()
                 }
@@ -216,11 +217,16 @@ class VlessDuplexHandler(
         }
     }
 
-    private fun startRelay(ctx: ChannelHandlerContext, header: VlessRequestHeader, initialPayload: ByteBuf) {
+    private fun startRelay(
+        logTagPrefix: String,
+        ctx: ChannelHandlerContext,
+        header: VlessRequestHeader,
+        initialPayload: ByteBuf
+    ) {
         phase = Phase.Relaying
-        val channel = ctx.channel()
-        val relay = TcpRelaySession(channel, maxPendingBytesPerDirection, "${header.host}:${header.port}")
-        relaySession = relay
+        val downstreamChannel = ctx.channel()
+        val relaySession = relaySessionFactory.newRelaySession(logTagPrefix, downstreamChannel)
+        this.relaySession = relaySession
 
         if (header.decodedAddons.isVision) {
             // allocate new uuid, headerBuf will release which owned uuid after start relay.
@@ -229,33 +235,38 @@ class VlessDuplexHandler(
                 put(header.uuid)
                 rewind()
             }
-            frameCodec = VisionFrameCodec(uuid, allocator, visionPaddingPolicy)
+            frameCodec = VisionFrameCodec(logTagPrefix, uuid, allocator, visionPaddingPolicy)
         }
 
-        // Do not read client data until the target is connected and able to accept writes.
-        channel.config().isAutoRead = false
-        enqueueClientBytes(relay, initialPayload)
+        enqueueClientBytes(relaySession, initialPayload)
 
+        // 32 KiB / 256 KiB
+        val lowWriteBufferWaterMark = 1 shl 14
+        val highWriteBufferWaterMark = 1 shl 18
         connectFuture = UpstreamChannelConnector.connect(
-            channel.eventLoop(),
+            downstreamChannel.eventLoop(),
             object : ChannelInitializer<SocketChannel>() {
-                override fun initChannel(peerChannel: SocketChannel) {
-                    peerChannel.config().isAutoRead = false
-                    peerChannel.pipeline().addLast(UpstreamChannelHandler(relay))
+                override fun initChannel(upstreamChannel: SocketChannel) {
+                    upstreamChannel.attr(CONNECTION_NUM_KEY).set(downstreamChannel.attr(CONNECTION_NUM_KEY).get())
+                    upstreamChannel.attr(LOG_TARGET_KEY).set(downstreamChannel.attr(LOG_TARGET_KEY).get())
+                    upstreamChannel.pipeline().addLast(LoggerHandler("up"))
+                    upstreamChannel.pipeline().addLast(RelayUpstreamInboundHandler(relaySession))
                 }
             },
             header.host,
             header.port,
             connectTimeoutMillis,
+            lowWriteBufferWaterMark,
+            highWriteBufferWaterMark
         ).addListener { future ->
             if (!future.isSuccess) {
-                relay.failed("could not connect to VLESS target", future.cause())
+                relaySession.failed("could not connect to target", future.cause())
             }
         }
     }
 
     private fun rejectHeader(ctx: ChannelHandlerContext, reason: String) {
-        logger.warn("Closing VLESS connection: $reason")
+        logger.warn("reject vless head by: $reason")
         phase = Phase.Closed
         releaseHeaderBuffer()
         ctx.close()

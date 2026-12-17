@@ -8,7 +8,7 @@ import io.netty.channel.socket.nio.NioSocketChannel
 import io.netty.handler.ssl.SslContextBuilder
 import io.netty.handler.ssl.SslHandler
 import io.netty.handler.ssl.util.InsecureTrustManagerFactory
-import org.givashot.reality.config.RealityConfig
+import org.givashot.reality.config.FallbackDest
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
@@ -27,7 +27,7 @@ data class HandshakeRecordProfile(
  * 收到的所有 0x17 (application_data) record 的长度。全程不需要解密内容。
  */
 class FallbackHandshakeRecordModel(
-    private val fallbackDest: RealityConfig.FallbackDest,
+    private val fallbackDest: FallbackDest,
     private val group: EventLoopGroup
 ) {
 

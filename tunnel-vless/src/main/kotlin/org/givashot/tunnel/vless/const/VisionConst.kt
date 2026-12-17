@@ -14,7 +14,7 @@ const val VISION_FRAME_HEADER_LENGTH = 5
 
 /**
  * Max padding handshake tls record count server side
- * HRR + SH + CCS + EE + CR + Certificate + CV + FINISHED
+ * SH * 2 + CCS + EE + CR + Certificate + CV + FINISHED
  */
 const val VISION_MAX_PADDING_COUNT_OVER_TLS_SERVER_SIDE = 8
 

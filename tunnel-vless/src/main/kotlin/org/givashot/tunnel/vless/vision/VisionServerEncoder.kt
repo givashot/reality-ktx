@@ -12,13 +12,17 @@ import org.givashot.tls.handshake.parseServerHello
 import org.givashot.tls.record.TlsRecord
 import org.givashot.tls.record.TlsRecordDecoder
 import org.givashot.tunnel.vless.const.*
+import org.slf4j.LoggerFactory
 import java.nio.ByteBuffer
 
 class VisionServerEncoder(
+    logTagPrefix: String,
     uuid: TlsByteBuf,
     private val allocator: TlsByteBufAllocator,
-    private val policy: VisionPaddingPolicy = VisionPaddingPolicy.DEFAULT,
+    private val policy: VisionPaddingPolicy
 ) {
+
+    private val logger = LoggerFactory.getLogger("$logTagPrefix#VisionServerEncoder")
 
     private var pendingUuid: TlsByteBuf? = uuid
 
@@ -37,7 +41,7 @@ class VisionServerEncoder(
      */
     var supportDirectRelay: Boolean? = null
 
-    private var detectedCCS = false
+    private var cipherTextPhase = false
 
     fun encode(input: ByteBuffer): TlsByteBuf {
         check(encoding) { "when encode end or direct relay, cannot encode anymore" }
@@ -59,8 +63,8 @@ class VisionServerEncoder(
                         if (tlsRecord.contentType == TLS_CONTENT_TYPE_HANDSHAKE) {
                             handshakeMessages.addAll(handshakeMessageDecoder.feed(tlsRecord.payload))
                         }
-                        if (tlsRecord.contentType == TLS_CONTENT_TYPE_CCS) {
-                            detectedCCS = true
+                        if (tlsRecord.contentType == TLS_CONTENT_TYPE_APPLICATION_DATA) {
+                            cipherTextPhase = true
                         }
                     }
                 }
@@ -68,25 +72,21 @@ class VisionServerEncoder(
                     handshakeMessages.firstOrNull { it.type == TLS_HANDSHAKE_CONTENT_TYPE_SERVER_HELLO }?.let {
                         if (supportDirectRelay == null) {
                             supportDirectRelay = it.supportDirectRelay()
+                            logger.atDebug().log { "supportDirectRelay: $supportDirectRelay" }
                         }
                     }
                 }
                 paddingCount += tlsRecords.size
-                val tls13CipherTextPhase = supportDirectRelay == true && detectedCCS
-                if ((tls13CipherTextPhase || paddingCount >= VISION_MAX_PADDING_COUNT_OVER_TLS_SERVER_SIDE)
-                    && tlsRecordDecoder.bufferSize() == 0
-                ) {
-                    // when tls13CipherTextPhase or paddingCount reached the max, and reached the boundary of tls record
-                    // we do not padding anymore in the next frame
-                    // in tls13CipherTextPhase case, means we're only padding the frame(contains server hello, ccs)
-                    // the next frame normally are 0x17 tls record, and we do not padding
-                    // most server response one tls record with a server flight(EE + CR + Certificate + CV + FINISHED) after server hello
-                    // the server flight tls record are no observable length fingerprinter, so we do not padding
-                    command = if (supportDirectRelay == true) {
-                        VISION_COMMAND_PADDING_DIRECT
-                    } else {
-                        VISION_COMMAND_PADDING_END
+                if (supportDirectRelay == true) {
+                    // When dest supports direct relay
+                    // it must wait until both ciphertext phase and reach the boundary of TLS record then can direct relay
+                    if (cipherTextPhase && tlsRecordDecoder.bufferSize() == 0) {
+                        command = VISION_COMMAND_PADDING_DIRECT
                     }
+                } else if (paddingCount >= VISION_MAX_PADDING_COUNT_OVER_TLS_SERVER_SIDE) {
+                    command = VISION_COMMAND_PADDING_END
+                }
+                if (command != VISION_COMMAND_PADDING_CONTINUE) {
                     tlsRecordDecoder.release()
                     handshakeMessageDecoder.release()
                     this@VisionServerEncoder.tlsRecordDecoder = null
@@ -140,6 +140,9 @@ class VisionServerEncoder(
         val uuid = pendingUuid?.buffer
         val uuidLength = uuid?.remaining() ?: 0
         val frameLength = uuidLength + VISION_FRAME_HEADER_LENGTH + inputLength + paddingLength
+        logger.atDebug().log {
+            "encode frame with tls = $tlsConnection, cmd = $command, input = $inputLength, padding = $paddingLength, frame = $frameLength"
+        }
         return allocator.allocate(frameLength).bufferApply {
             uuid?.let {
                 put(it)

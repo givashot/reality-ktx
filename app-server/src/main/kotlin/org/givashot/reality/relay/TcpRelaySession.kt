@@ -2,24 +2,24 @@ package org.givashot.reality.relay
 
 import io.netty.buffer.ByteBuf
 import io.netty.channel.Channel
-import org.givashot.reality.CONNECTION_NUM_KEY
 import org.slf4j.LoggerFactory
 import java.util.*
+import java.util.concurrent.atomic.AtomicLong
 
-class TcpRelaySession(
+class TcpRelaySession internal constructor(
+    logTagPrefix: String,
     private val downstream: Channel,
-    private val maxPendingBytesPerDirection: Long,
-    target: String
+    private val lowReadBufferMark: Int,
+    private val highReadBufferMark: Int,
+    private val globalCacheSize: AtomicLong,
+    private val maxGlobalCacheSize: Long,
 ) {
 
-    private data class PendingDownstreamWrite(val bytes: ByteBuf, val size: Int)
+    private val logger = LoggerFactory.getLogger("$logTagPrefix#TcpRelaySession")
 
-    private val logger = LoggerFactory.getLogger("TcpRelaySession#${downstream.attr(CONNECTION_NUM_KEY).get()}#$target")
-
-    private val pendingDownstreamWrites = ArrayDeque<PendingDownstreamWrite>()
-    private var upstreamChannel: Channel? = null
-    private var downToUpPendingBytes = 0L
-    private var upToDownPendingBytes = 0L
+    private val downstreamPendingWrites = ArrayDeque<ByteBuf>()
+    private val upstreamPendingWrites = ArrayDeque<ByteBuf>()
+    private var upstream: Channel? = null
     var closed: Boolean = false
         private set
 
@@ -32,24 +32,15 @@ class TcpRelaySession(
             bytes.release()
             return
         }
-
-        val size = bytes.readableBytes()
-        if (!reserveDownToUpBytes(size)) {
-            bytes.release()
-            failPendingLimit("down-to-up")
-            return
-        }
-
-        val target = upstreamChannel
-        if (target == null || !target.isActive) {
-            pendingDownstreamWrites.addLast(PendingDownstreamWrite(bytes, size))
-            updateReadState()
+        if (upstream.writable()) {
+            upstream!!.writeAndFlush(bytes)
         } else {
-            writeToUpFromDown(target, bytes, size, flush = true)
+            downstream.addPendingWrites(bytes)
         }
     }
 
     fun enqueueUpstreamBytes(bytes: ByteBuf) {
+        val upstream = checkNotNull(upstream)
         if (!bytes.isReadable) {
             bytes.release()
             return
@@ -59,167 +50,160 @@ class TcpRelaySession(
             return
         }
 
-        val size = bytes.readableBytes()
-        if (!reserveUpToDownBytes(size)) {
-            bytes.release()
-            failPendingLimit("up-to-down")
-            return
+        if (downstream.writable()) {
+            downstream.writeAndFlush(bytes)
+        } else {
+            upstream.addPendingWrites(bytes)
         }
-        writeToDownFromUp(bytes, size)
     }
 
     fun upstreamConnected(upstream: Channel) {
+        logger.info("up connected")
         if (closed) {
             upstream.close()
             return
         }
-        upstreamChannel = upstream
-        drainDownstreamWrites()
-        updateReadState()
+        this@TcpRelaySession.upstream = upstream
+        if (upstream.writable()) {
+            downstream.drainPendingWrites()
+        }
     }
 
     fun downstreamWritabilityChanged() {
-        updateReadState()
+        logger.info("down writable changed, writable = ${downstream.isWritable}, netty pending = ${downstream.nettyPendingWrites()}")
+        if (downstream.writable()) {
+            upstream?.drainPendingWrites()
+        }
     }
 
     fun upstreamWritabilityChanged() {
-        drainDownstreamWrites()
-        updateReadState()
+        val upstream = checkNotNull(upstream)
+        logger.info("up writable changed, writable = ${upstream.isWritable}, netty pending = ${upstream.nettyPendingWrites()}")
+        if (upstream.writable()) {
+            downstream.drainPendingWrites()
+        }
     }
 
     fun failed(reason: String, cause: Throwable? = null) {
         if (closed) return
         closed = true
         if (cause == null) {
-            logger.warn("Closing relay connection: $reason")
+            logger.warn("relay session failed: $reason")
         } else {
-            logger.warn("Closing relay connection: $reason", cause)
+            logger.warn("relay session failed: $reason", cause)
         }
         closeChannels()
     }
 
     fun downstreamClosed() {
-        logger.info("downstream closed")
         if (closed) return
         closed = true
         closeChannels()
     }
 
     fun upstreamClosed() {
-        logger.info("upstream closed")
         if (closed) return
         closed = true
         closeChannels()
     }
 
-    private fun drainDownstreamWrites() {
-        val target = upstreamChannel ?: return
-        if (closed || !target.isActive || !target.isWritable) return
-
-        while (pendingDownstreamWrites.isNotEmpty() && target.isActive && target.isWritable) {
-            val pending = pendingDownstreamWrites.removeFirst()
-            writeToUpFromDown(target, pending.bytes, pending.size, flush = false)
-        }
-        if (target.isActive) target.flush()
+    private fun Channel?.writable(): Boolean {
+        return this != null && this.isActive && this.isWritable
     }
 
-    private fun writeToUpFromDown(target: Channel, bytes: ByteBuf, size: Int, flush: Boolean) {
-        val future = if (flush) target.writeAndFlush(bytes) else target.write(bytes)
-        updateReadState()
-        future.addListener { writeFuture ->
-            downToUpPendingBytes -= size.toLong()
-            if (!writeFuture.isSuccess) {
-                failed("writing downstream data to fallback upstream failed", writeFuture.cause())
+    private fun Channel?.nettyPendingWrites(): Long {
+        return this?.unsafe()?.outboundBuffer()?.totalPendingWriteBytes() ?: 0L
+    }
+
+    private fun Channel.addPendingWrites(bytes: ByteBuf) {
+        val pendingWrites = if (this == downstream) downstreamPendingWrites else upstreamPendingWrites
+        pendingWrites.addLast(bytes)
+        val curGlobalCacheSize = globalCacheSize.addAndGet(bytes.readableBytes().toLong())
+        val pendingWritesLen = pendingWrites.totalLen()
+        logger.atDebug().log {
+            if (this == downstream) {
+                "down add pending writes, total cache = $pendingWritesLen, up netty pending = ${upstream.nettyPendingWrites()}"
             } else {
-                updateReadState()
+                "up add pending writes, total cache = $pendingWritesLen, down netty pending = ${downstream.nettyPendingWrites()}"
             }
         }
+        if (pendingWritesLen >= highReadBufferMark || curGlobalCacheSize >= maxGlobalCacheSize) {
+            setAutoRead(false)
+        }
     }
 
-    private fun writeToDownFromUp(bytes: ByteBuf, size: Int) {
-        val future = downstream.writeAndFlush(bytes)
-        updateReadState()
-        future.addListener { writeFuture ->
-            upToDownPendingBytes -= size.toLong()
-            if (!writeFuture.isSuccess) {
-                failed("writing fallback upstream data to downstream failed", writeFuture.cause())
+    private fun Channel.drainPendingWrites() {
+        val pendingWrites = if (this == downstream) downstreamPendingWrites else upstreamPendingWrites
+        val target = if (this == downstream) upstream else downstream
+        if (closed || target == null || !target.writable()) return
+        val holdName = if (this == downstream) "down" else "up"
+        val targetName = if (this == downstream) "up" else "down"
+        logger.atDebug().log {
+            "start drain from $holdName, cache pending = ${pendingWrites.totalLen()}, " +
+                    "$targetName writable = ${target.writable()}, $targetName netty pending = ${target.nettyPendingWrites()}"
+        }
+        var pendingSizeDrained = 0L
+        while (pendingWrites.isNotEmpty() && target.writable()) {
+            val bytes = pendingWrites.removeFirst()
+            pendingSizeDrained += bytes.readableBytes().toLong()
+            target.write(bytes)
+        }
+        target.flush()
+        val afterWritesLen = pendingWrites.totalLen()
+        logger.atDebug().log {
+            "end drain from $holdName, cache pending = $afterWritesLen, " +
+                    "$targetName writable = ${target.writable()}, $targetName netty pending = ${target.nettyPendingWrites()}"
+        }
+        if (afterWritesLen <= lowReadBufferMark
+            && globalCacheSize.addAndGet(0 - pendingSizeDrained) < maxGlobalCacheSize
+        ) {
+            setAutoRead(true)
+        }
+    }
+
+    private fun Channel.setAutoRead(enabled: Boolean) {
+        if (config().isAutoRead != enabled) {
+            config().isAutoRead = enabled
+            val logMsg = if (this == downstream) {
+                "downstream set autoRead to $enabled, cur pending writes len = ${downstreamPendingWrites.totalLen()}, " +
+                        "cur global cache size = ${globalCacheSize.get()}"
             } else {
-                updateReadState()
-            }
-        }
-    }
-
-    private fun reserveDownToUpBytes(size: Int): Boolean {
-        if (size.toLong() > maxPendingBytesPerDirection - downToUpPendingBytes) return false
-        downToUpPendingBytes += size.toLong()
-        return true
-    }
-
-    private fun reserveUpToDownBytes(size: Int): Boolean {
-        if (size.toLong() > maxPendingBytesPerDirection - upToDownPendingBytes) return false
-        upToDownPendingBytes += size.toLong()
-        return true
-    }
-
-    private fun updateReadState() {
-        if (closed) {
-            setAutoRead(downstream, false)
-            upstreamChannel?.let { setAutoRead(it, false) }
-            return
-        }
-
-        val upstream = upstreamChannel
-        setAutoRead(
-            downstream,
-            upstream != null &&
-                    upstream.isActive &&
-                    upstream.isWritable &&
-                    downToUpPendingBytes < maxPendingBytesPerDirection,
-        )
-        upstream?.let {
-            setAutoRead(
-                it,
-                downstream.isActive &&
-                        downstream.isWritable &&
-                        upToDownPendingBytes < maxPendingBytesPerDirection,
-            )
-        }
-    }
-
-    private fun setAutoRead(channel: Channel, enabled: Boolean) {
-        if (channel.config().isAutoRead != enabled) {
-            channel.config().isAutoRead = enabled
-            val logMsg = if (channel == downstream) {
-                "downstream setAutoRead, enabled=$enabled"
-            } else {
-                "upstream setAutoRead, enabled=$enabled"
+                "upstream set autoRead to $enabled, cur pending writes len = ${upstreamPendingWrites.totalLen()}, " +
+                        "cur global cache size = ${globalCacheSize.get()}"
             }
             logger.info(logMsg)
         }
     }
 
-    private fun releasePendingDownstreamWrites() {
-        while (pendingDownstreamWrites.isNotEmpty()) {
-            val pending = pendingDownstreamWrites.removeFirst()
-            downToUpPendingBytes -= pending.size.toLong()
-            pending.bytes.release()
+    private fun ArrayDeque<ByteBuf>.totalLen(): Int = sumOf { it.readableBytes() }
+
+    private fun releasePendingWrites() {
+        var pendingSize = 0L
+        downstreamPendingWrites.removeIf {
+            it.release()
+            pendingSize += it.readableBytes().toLong()
+            true
         }
+        upstreamPendingWrites.removeIf {
+            it.release()
+            pendingSize += it.readableBytes().toLong()
+            true
+        }
+        globalCacheSize.addAndGet(0 - pendingSize)
     }
 
     private fun closeChannels() {
-        releasePendingDownstreamWrites()
-        setAutoRead(downstream, false)
-        if (downstream.isActive) downstream.close()
-        upstreamChannel?.let {
-            setAutoRead(it, false)
-            if (it.isActive) it.close()
+        releasePendingWrites()
+        if (downstream.isActive) {
+            logger.info("manual close down")
+            downstream.close()
         }
-    }
-
-    private fun failPendingLimit(direction: String) {
-        failed(
-            "pending bytes exceeded $maxPendingBytesPerDirection-byte limit ($direction)",
-        )
+        upstream?.let {
+            if (it.isActive) {
+                logger.info("manual close up")
+                it.close()
+            }
+        }
     }
 
 }

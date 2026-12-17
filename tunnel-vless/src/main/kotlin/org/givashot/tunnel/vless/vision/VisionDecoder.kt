@@ -4,9 +4,15 @@ import org.givashot.tls.buffer.TlsByteBuf
 import org.givashot.tls.buffer.TlsByteBufAllocator
 import org.givashot.tls.buffer.TlsByteBufQueue
 import org.givashot.tunnel.vless.const.*
+import org.slf4j.LoggerFactory
 import java.nio.ByteBuffer
 
-class VisionDecoder(private val allocator: TlsByteBufAllocator) {
+class VisionDecoder(
+    logTagPrefix: String,
+    private val allocator: TlsByteBufAllocator
+) {
+
+    private val logger = LoggerFactory.getLogger("$logTagPrefix#VisionDecoder")
 
     private val buffered = TlsByteBufQueue(allocator)
     private var firstFrame = true
@@ -60,7 +66,14 @@ class VisionDecoder(private val allocator: TlsByteBufAllocator) {
                 decoded.close()
                 throw IllegalArgumentException("Data follows terminal Vision frame")
             }
+            logger.atDebug().log {
+                "decoded with input = ${input.remaining()}, cmd = $command, content = $contentLength, " +
+                        "padding = $paddingLength, frame = $frameLength"
+            }
             return decoded
+        }
+        logger.atDebug().log {
+            "decode called with input = ${input.remaining()}, returned none, need more bytes"
         }
         return allocator.allocate(0)
     }

@@ -1,7 +1,6 @@
 package org.givashot.reality.handler
 
 import io.netty.buffer.ByteBuf
-import io.netty.buffer.ByteBufUtil
 import io.netty.channel.*
 import io.netty.handler.timeout.IdleStateHandler
 import io.netty.util.AttributeKey
@@ -11,10 +10,11 @@ import org.givashot.reality.authentication.Authenticator
 import org.givashot.reality.buffer.NettyTlsByteBufAllocator
 import org.givashot.reality.buffer.transferToByteBuf
 import org.givashot.reality.buffer.transferToCompositeBuffer
+import org.givashot.reality.config.Buffer
 import org.givashot.reality.crypto.applyAuthKeySignature
 import org.givashot.reality.fallback.FallbackHandlerFactory
 import org.givashot.reality.fallback.HandshakeRecordProfile
-import org.givashot.reality.handler.VlessDuplexHandler.Companion.TARGET_KEY
+import org.givashot.reality.handler.VlessDuplexHandler.Companion.LOG_TARGET_KEY
 import org.givashot.tls.ServerProfile
 import org.givashot.tls.buffer.TlsByteBuf
 import org.givashot.tls.connection.TlsClientEvent
@@ -30,6 +30,7 @@ class RealityTlsConnectionHandler(
     private val authenticator: Authenticator,
     private val handshakeRecordProfile: HandshakeRecordProfile,
     private val fallbackHandlerFactory: FallbackHandlerFactory,
+    private val proxyBufferConfig: Buffer.Config
 ) : ChannelDuplexHandler(), TlsOuterEncryptionBypass {
 
     companion object {
@@ -49,7 +50,6 @@ class RealityTlsConnectionHandler(
     // Each direction leaves TLS on its own, irreversibly.
     private var inboundPassthrough = false
     private var outboundPassthrough = false
-    private var readingTls = false
 
     private var connLogger: Logger? = null
     private var connTargetLogger: Logger? = null
@@ -59,18 +59,17 @@ class RealityTlsConnectionHandler(
             return if (connTargetLogger != null) {
                 connTargetLogger!!
             } else {
-                if (context!!.channel().hasAttr(TARGET_KEY)) {
+                if (context!!.channel().hasAttr(LOG_TARGET_KEY)) {
                     connLogger = null
                     connTargetLogger = LoggerFactory.getLogger(
-                        "TlsHandler" +
-                                "#${context!!.channel().attr(CONNECTION_NUM_KEY).get()}" +
-                                "#${context!!.channel().attr(TARGET_KEY).get()}"
+                        "#${context!!.channel().attr(CONNECTION_NUM_KEY).get()}" +
+                            "#${context!!.channel().attr(LOG_TARGET_KEY).get()}#TlsHandler"
                     )
                     connTargetLogger!!
                 } else {
                     if (connLogger == null) {
                         connLogger =
-                            LoggerFactory.getLogger("TlsHandler#${context!!.channel().attr(CONNECTION_NUM_KEY).get()}")
+                            LoggerFactory.getLogger("#${context!!.channel().attr(CONNECTION_NUM_KEY).get()}#TlsHandler")
                     }
                     connLogger!!
                 }
@@ -78,15 +77,10 @@ class RealityTlsConnectionHandler(
         }
 
     override fun stopDecrypting() {
-        logger.info("Stop decrypting called")
-        if (inboundPassthrough) return
         inboundPassthrough = true
-        // While records are being read, the read loop hands over the undecrypted rest once it unwinds.
-        if (!readingTls) forwardUndecryptedInbound(checkNotNull(context))
     }
 
     override fun stopEncrypting() {
-        logger.info("Stop encrypting called")
         outboundPassthrough = true
     }
 
@@ -119,40 +113,46 @@ class RealityTlsConnectionHandler(
             }
 
             tlsConnection.feed(input.nioBuffer())
-            readingTls = true
-            try {
-                while (!inboundPassthrough && !switchedToFallback) {
-                    val event = tlsConnection.nextEvent() ?: break
-                    handleClientEvent(ctx, event)
-                    if (event is TlsClientEvent.ClientError || event is TlsClientEvent.ClientAlert) break
-                }
-            } finally {
-                readingTls = false
+            while (!inboundPassthrough && !switchedToFallback) {
+                val event = tlsConnection.nextEvent() ?: break
+                handleClientEvent(ctx, event)
+                if (event is TlsClientEvent.ClientError || event is TlsClientEvent.ClientAlert) break
             }
-            if (inboundPassthrough) forwardUndecryptedInbound(ctx)
+            if (inboundPassthrough) {
+                ctx.fireChannelRead(tlsConnection.drainUndecryptedInbound().transferToByteBuf())
+            }
         } finally {
             input.release()
         }
     }
 
+    override fun exceptionCaught(ctx: ChannelHandlerContext, cause: Throwable) {
+        logger.error("exception caught", cause)
+        if (authenticated) {
+            if (cause is TlsUsageException) {
+                closeAfterWrite(
+                    ctx,
+                    writeOutbound(ctx, listOf(cause.replyAlertRecord)),
+                    "exception caught in tls handler",
+                    cause
+                )
+            } else {
+                close(ctx, "exception caught in tls handler", cause)
+            }
+        } else {
+            switchToFallback(ctx, "exception caught in tls handler", cause)
+        }
+    }
+
+    override fun channelInactive(ctx: ChannelHandlerContext) {
+        tlsConnection.close(ctx.channel().attr(CLOSE_CAUSE_KEY).get())
+        initByteBuf?.release()
+        super.channelInactive(ctx)
+    }
+
     override fun write(ctx: ChannelHandlerContext, msg: Any, promise: ChannelPromise) {
         if (!outboundPassthrough && msg is ByteBuf && tlsConnection.state == TlsState.Established) {
             try {
-                val dumpMsg = {
-                    val maxDumpSize = if (logger.isDebugEnabled) Int.MAX_VALUE else 100
-                    "write outbound application bytes, size = ${msg.readableBytes()}, dump_content = ${
-                        ByteBufUtil.hexDump(
-                            msg,
-                            msg.readerIndex(),
-                            msg.readableBytes().coerceAtMost(maxDumpSize)
-                        )
-                    }"
-                }
-                if (logger.isDebugEnabled) {
-                    logger.debug(dumpMsg.invoke())
-                } else {
-                    logger.atInfo().log(dumpMsg)
-                }
                 val records = tlsConnection.execute(
                     TlsCommand.SendApplicationData(msg.nioBuffer())
                 )
@@ -165,27 +165,7 @@ class RealityTlsConnectionHandler(
         super.write(ctx, msg, promise)
     }
 
-    override fun exceptionCaught(ctx: ChannelHandlerContext, cause: Throwable) {
-        logger.error("exception caught", cause)
-        if (authenticated) {
-            if (cause is TlsUsageException) {
-                closeAfterWrite(
-                    ctx,
-                    writeOutbound(ctx, listOf(cause.replyAlertRecord)),
-                    cause.message,
-                    cause
-                )
-            } else {
-                close(ctx, "TLS connection handler failed", cause)
-            }
-        } else {
-            switchToFallback(ctx, "TLS connection handler failed", cause)
-        }
-    }
-
     override fun close(ctx: ChannelHandlerContext, promise: ChannelPromise?) {
-        logger.info("close called, outboundPassthrough = $outboundPassthrough")
-        // the proxy dest closed the connection or idle timeout
         if (!outboundPassthrough) {
             // we hold the outer tls connection, we should send close notify
             val records = tlsConnection.execute(TlsCommand.Close)
@@ -199,11 +179,73 @@ class RealityTlsConnectionHandler(
         }
     }
 
-    override fun channelInactive(ctx: ChannelHandlerContext) {
-        logger.info("channelInactive called")
-        tlsConnection.close(ctx.channel().attr(CLOSE_CAUSE_KEY).get())
-        initByteBuf?.release()
-        super.channelInactive(ctx)
+    private fun handleClientEvent(ctx: ChannelHandlerContext, event: TlsClientEvent) {
+        when (event) {
+            is TlsClientEvent.ClientAlert -> {
+                if (event.reply != null) {
+                    closeAfterWrite(
+                        ctx,
+                        writeOutbound(ctx, listOf(event.reply!!)),
+                        "received a close notify from client"
+                    )
+                } else {
+                    close(ctx, "received a fatal alert or user cancelled from client")
+                }
+            }
+
+            is TlsClientEvent.ClientHello -> {
+                check(!authenticated) { "Received a second ClientHello" }
+                event.use {
+                    when (val auth = authenticator.doAuth(event.data, allocator)) {
+                        is AuthResult.Failure -> switchToFallback(ctx, auth.reason.toString())
+                        is AuthResult.Success -> {
+                            authenticated = true
+                            logger.info("received client hello, auth success")
+                            ctx.channel().setOption(
+                                ChannelOption.WRITE_BUFFER_WATER_MARK,
+                                WriteBufferWaterMark(
+                                    proxyBufferConfig.nettyWriteLowBufferMark,
+                                    proxyBufferConfig.nettyWriteHighBufferMark
+                                )
+                            )
+                            sendServerFlight(ctx, auth.authKey)
+                        }
+                    }
+                }
+            }
+
+            TlsClientEvent.ClientFinished -> {
+                logger.info("client finished, transition to established state")
+            }
+
+            is TlsClientEvent.ClientApplicationData -> {
+                ctx.fireChannelRead(event.decryptedPayload.transferToByteBuf())
+            }
+
+            is TlsClientEvent.ClientKeyUpdate -> {
+                event.reply?.let {
+                    writeOutbound(ctx, listOf(it))
+                }
+            }
+
+            is TlsClientEvent.ClientError -> {
+                if (!authenticated) {
+                    event.reply.close()
+                    switchToFallback(
+                        ctx,
+                        "client tls error",
+                        event.peerProtocolException
+                    )
+                } else {
+                    closeAfterWrite(
+                        ctx,
+                        writeOutbound(ctx, listOf(event.reply)),
+                        "client tls error",
+                        event.peerProtocolException
+                    )
+                }
+            }
+        }
     }
 
     private fun writeOutbound(ctx: ChannelHandlerContext, records: List<TlsByteBuf>): ChannelFuture {
@@ -215,7 +257,7 @@ class RealityTlsConnectionHandler(
     }
 
     private fun close(ctx: ChannelHandlerContext, reason: String? = null, cause: Throwable? = null) {
-        logger.info("manual close called with reason = $reason in TLS state ${tlsConnection.state}", cause)
+        logger.info("manual close called with reason: $reason, current tls state ${tlsConnection.state}", cause)
         if (!ctx.channel().isActive) return
         ctx.channel().attr(CLOSE_CAUSE_KEY).set(cause)
         ctx.close()
@@ -230,84 +272,7 @@ class RealityTlsConnectionHandler(
         writeFuture.addListener(ChannelFutureListener { close(ctx, reason, cause) })
     }
 
-    private fun handleClientEvent(ctx: ChannelHandlerContext, event: TlsClientEvent) {
-        logger.info("handleClientEvent called with event: ${event::class.simpleName}")
-        when (event) {
-            is TlsClientEvent.ClientAlert -> {
-                if (event.reply != null) {
-                    closeAfterWrite(
-                        ctx,
-                        writeOutbound(ctx, listOf(event.reply!!)),
-                        "received a close notify"
-                    )
-                } else {
-                    close(ctx, "received a fatal alert or user cancelled")
-                }
-            }
-
-            is TlsClientEvent.ClientHello -> {
-                check(!authenticated) { "Received a second ClientHello" }
-                event.use {
-                    when (val auth = authenticator.doAuth(event.data, allocator)) {
-                        is AuthResult.Failure -> switchToFallback(ctx, auth.reason.toString())
-                        is AuthResult.Success -> {
-                            authenticated = true
-                            sendServerFlight(ctx, auth.authKey)
-                        }
-                    }
-                }
-            }
-
-            TlsClientEvent.ClientFinished -> Unit
-
-            is TlsClientEvent.ClientApplicationData -> {
-                val dataBuf = event.decryptedPayload.transferToByteBuf()
-                val dumpMsg = {
-                    val maxDumpSize = if (logger.isDebugEnabled) Int.MAX_VALUE else 100
-                    "received inbound application bytes, size = ${dataBuf.readableBytes()}, dump_content = ${
-                        ByteBufUtil.hexDump(
-                            dataBuf,
-                            dataBuf.readerIndex(),
-                            dataBuf.readableBytes().coerceAtMost(maxDumpSize)
-                        )
-                    }"
-                }
-                if (logger.isDebugEnabled) {
-                    logger.debug(dumpMsg.invoke())
-                } else {
-                    logger.atInfo().log(dumpMsg)
-                }
-                ctx.fireChannelRead(dataBuf)
-            }
-
-            is TlsClientEvent.ClientKeyUpdate -> {
-                event.reply?.let {
-                    writeOutbound(ctx, listOf(it))
-                }
-            }
-
-            is TlsClientEvent.ClientError -> {
-                if (!authenticated) {
-                    event.reply.close()
-                    switchToFallback(
-                        ctx,
-                        event.peerProtocolException.message.toString(),
-                        event.peerProtocolException
-                    )
-                } else {
-                    closeAfterWrite(
-                        ctx,
-                        writeOutbound(ctx, listOf(event.reply)),
-                        event.peerProtocolException.message,
-                        event.peerProtocolException
-                    )
-                }
-            }
-        }
-    }
-
     private fun sendServerFlight(ctx: ChannelHandlerContext, authKey: ByteArray) {
-        logger.info("sendServerFlight called")
         val reply = TlsCommand.SendServerFlight(
             EncryptedExtensionsData(),
             applyAuthKeySignature(authKey, allocator),
@@ -323,7 +288,7 @@ class RealityTlsConnectionHandler(
         if (switchedToFallback || authenticated) return
         switchedToFallback = true
         tlsConnection.close(cause)
-        logger.warn("Switching unauthenticated connection to fallback: $reason", cause)
+        logger.warn("switching unauthenticated connection to fallback: $reason", cause)
         val fallbackHandler = fallbackHandlerFactory.newForwardHandler(initByteBuf)
         val currentHandlerName = ctx.name()
         ctx.pipeline().apply {
@@ -341,26 +306,6 @@ class RealityTlsConnectionHandler(
             addAfter(ctx.name(), fallbackHandler::class.java.simpleName, fallbackHandler)
             remove(this@RealityTlsConnectionHandler)
         }
-    }
-
-    private fun forwardUndecryptedInbound(ctx: ChannelHandlerContext) {
-        val restByteBuf = tlsConnection.drainUndecryptedInbound().transferToByteBuf()
-        val dumpMsg = {
-            val maxDumpSize = if (logger.isDebugEnabled) Int.MAX_VALUE else 100
-            "forwardUndecryptedInbound called, rest.size = ${restByteBuf.readableBytes()}, dump_content = ${
-                ByteBufUtil.hexDump(
-                    restByteBuf,
-                    restByteBuf.readerIndex(),
-                    restByteBuf.readableBytes().coerceAtMost(maxDumpSize)
-                )
-            }"
-        }
-        if (logger.isDebugEnabled) {
-            logger.debug(dumpMsg.invoke())
-        } else {
-            logger.atInfo().log(dumpMsg)
-        }
-        ctx.fireChannelRead(restByteBuf)
     }
 
 }

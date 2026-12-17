@@ -5,14 +5,15 @@ import org.givashot.tls.buffer.TlsByteBufAllocator
 import java.nio.ByteBuffer
 
 class VisionFrameCodec(
+    logTagPrefix: String,
     uuid: TlsByteBuf,
     allocator: TlsByteBufAllocator,
-    private val policy: VisionPaddingPolicy = VisionPaddingPolicy.DEFAULT,
+    policy: VisionPaddingPolicy
 ) {
 
-    val serverEncoder by lazy { VisionServerEncoder(uuid, allocator, policy) }
+    val serverEncoder by lazy { VisionServerEncoder(logTagPrefix, uuid, allocator, policy) }
 
-    val decoder by lazy { VisionDecoder(allocator) }
+    val decoder by lazy { VisionDecoder(logTagPrefix, allocator) }
 
     fun serverEncode(input: ByteBuffer): TlsByteBuf {
         return serverEncoder.encode(input)

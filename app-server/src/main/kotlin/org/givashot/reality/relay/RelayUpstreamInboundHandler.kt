@@ -5,11 +5,11 @@ import io.netty.channel.ChannelHandlerContext
 import io.netty.channel.ChannelInboundHandlerAdapter
 import io.netty.util.ReferenceCountUtil
 
-class UpstreamChannelHandler(private val tcpRelaySession: TcpRelaySession) : ChannelInboundHandlerAdapter() {
+class RelayUpstreamInboundHandler(private val tcpRelaySession: TcpRelaySession) : ChannelInboundHandlerAdapter() {
 
     override fun channelActive(ctx: ChannelHandlerContext) {
         tcpRelaySession.upstreamConnected(ctx.channel())
-        ctx.fireChannelActive()
+        super.channelActive(ctx)
     }
 
     override fun channelRead(ctx: ChannelHandlerContext, msg: Any) {
@@ -19,16 +19,15 @@ class UpstreamChannelHandler(private val tcpRelaySession: TcpRelaySession) : Cha
 
     override fun channelWritabilityChanged(ctx: ChannelHandlerContext) {
         tcpRelaySession.upstreamWritabilityChanged()
-        ctx.fireChannelWritabilityChanged()
+        super.channelWritabilityChanged(ctx)
+    }
+
+    override fun exceptionCaught(ctx: ChannelHandlerContext, cause: Throwable) {
+        tcpRelaySession.failed("exception caught in upstream inbond handler", cause)
+        ctx.close()
     }
 
     override fun channelInactive(ctx: ChannelHandlerContext) {
         tcpRelaySession.upstreamClosed()
     }
-
-    override fun exceptionCaught(ctx: ChannelHandlerContext, cause: Throwable) {
-        tcpRelaySession.failed("fallback peer channel failed", cause)
-        ctx.close()
-    }
-
 }

@@ -17,25 +17,29 @@ import org.givashot.reality.fallback.FallbackHandshakeRecordModel
 import org.givashot.reality.handler.LoggerHandler
 import org.givashot.reality.handler.RealityTlsConnectionHandler
 import org.givashot.reality.handler.VlessDuplexHandler
+import org.givashot.reality.relay.TcpRelaySessionFactory
 import org.slf4j.LoggerFactory
 import java.util.concurrent.atomic.AtomicLong
+
 
 val CONNECTION_NUM_KEY: AttributeKey<Long> = AttributeKey.valueOf("CONNECTION_NUM_KEY")
 
 fun main() {
-    val config = loadAppConfig()
-    configureLogging(config)
+    val appConfig = loadAppConfig()
+    configureLogging(appConfig)
     val logger = LoggerFactory.getLogger("org.givashot.reality.AppServer")
     val boss = MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory())
     val workers = MultiThreadIoEventLoopGroup(0, NioIoHandler.newFactory())
     try {
         val authenticator = Authenticator(
-            config.server.reality
+            appConfig.server.reality
         )
-        val handshakeRecordProfile = FallbackHandshakeRecordModel(config.server.reality.fallbackDest, workers).learn()
+        val handshakeRecordProfile = FallbackHandshakeRecordModel(appConfig.server.fallbackDest, workers).learn()
         val fallbackHandlerFactory = FallbackHandlerFactory(
-            fallbackDest = config.server.reality.fallbackDest
+            fallbackDest = appConfig.server.fallbackDest,
+            fallbackBufferConfig = appConfig.server.buffer.fallback
         )
+        val proxyRelaySessionFactory = TcpRelaySessionFactory(appConfig.server.buffer.proxy)
         val connectionNum = AtomicLong()
         val server: Channel = ServerBootstrap()
             .group(boss, workers)
@@ -49,11 +53,12 @@ fun main() {
                         IdleStateHandler::class.java.simpleName,
                         IdleStateHandler(0, 0, 60 * 5)
                     )
-                    ch.pipeline().addLast(LoggerHandler::class.java.simpleName, LoggerHandler())
+                    ch.pipeline().addLast(LoggerHandler::class.java.simpleName, LoggerHandler("down"))
                     val tlsConnectionHandler = RealityTlsConnectionHandler(
                         authenticator = authenticator,
                         handshakeRecordProfile = handshakeRecordProfile,
                         fallbackHandlerFactory = fallbackHandlerFactory,
+                        proxyBufferConfig = appConfig.server.buffer.proxy
                     )
                     ch.pipeline().addLast(
                         RealityTlsConnectionHandler::class.java.simpleName,
@@ -61,19 +66,19 @@ fun main() {
                     )
                     ch.pipeline().addLast(
                         VlessDuplexHandler::class.java.simpleName,
-                        VlessDuplexHandler(tlsOuterBypass = tlsConnectionHandler)
+                        VlessDuplexHandler(tlsOuterBypass = tlsConnectionHandler, relaySessionFactory = proxyRelaySessionFactory)
                     )
                 }
             })
-            .bind(config.server.port)
+            .bind(appConfig.server.port)
             .sync()
             .channel()
         logger.info(
             "Reality server started on port {}, " +
                     "\n AppConfig = {}" +
                     "\n handshakeRecordProfile = {}",
-            config.server.port,
-            config,
+            appConfig.server.port,
+            appConfig,
             handshakeRecordProfile
         )
         server.closeFuture().sync()

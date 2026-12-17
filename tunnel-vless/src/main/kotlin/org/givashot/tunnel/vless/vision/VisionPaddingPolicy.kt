@@ -33,14 +33,4 @@ class VisionPaddingPolicy(
         }
     }
 
-    companion object {
-        val DEFAULT = VisionPaddingPolicy()
-
-        fun fromTestSeed(values: List<Int>?): VisionPaddingPolicy =
-            if (values == null || values.size < 4) {
-                DEFAULT
-            } else {
-                VisionPaddingPolicy(values[0], values[1], values[2], values[3])
-            }
-    }
 }

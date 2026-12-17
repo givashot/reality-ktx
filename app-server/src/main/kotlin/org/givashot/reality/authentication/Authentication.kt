@@ -1,7 +1,7 @@
 package org.givashot.reality.authentication
 
 import io.netty.buffer.ByteBufUtil
-import org.givashot.reality.config.RealityConfig
+import org.givashot.reality.config.Reality
 import org.givashot.reality.crypto.RealityCrypto
 import org.givashot.reality.ext.toHexByteArrayPadded
 import org.givashot.tls.buffer.TlsByteBufAllocator
@@ -22,7 +22,7 @@ sealed interface AuthResult {
 }
 
 class Authenticator(
-    realityConfig: RealityConfig,
+    realityConfig: Reality,
 ) {
 
     private val acceptableSnis = realityConfig.acceptableSnis.toTypedArray()
