@@ -1,12 +1,10 @@
 package org.givashot.tls.handshake
 
 import org.givashot.tls.ServerProfile
+import org.givashot.tls.buffer.TlsByteBuf
 import org.givashot.tls.connection.ClientFinishedVerificationFailedException
-import org.givashot.tls.connection.UnexpectedExtraHandshakeDataException
-import org.givashot.tls.crypto.ApplicationTrafficSecrets
-import org.givashot.tls.crypto.HandshakeTrafficSecrets
-import org.givashot.tls.crypto.Tls13KeySchedule
-import org.givashot.tls.crypto.TrafficKeys
+import org.givashot.tls.crypto.*
+import java.nio.ByteBuffer
 
 /**
  * TLS 1.3 server handshake orchestration: negotiation, transcript, and driving the [Tls13KeySchedule] and
@@ -15,9 +13,10 @@ import org.givashot.tls.crypto.TrafficKeys
  */
 internal class Tls13ServerHandshake(
     private val profile: ServerProfile,
-    private val codec: Tls13HandshakeCodec = Tls13HandshakeCodec(),
-    private val state: HandshakeState = HandshakeState(),
+    private val state: HandshakeState = HandshakeState(profile.allocator),
+    private val codec: Tls13HandshakeCodec = Tls13HandshakeCodec(profile.allocator),
 ) {
+
     val handshakeTrafficSecrets: HandshakeTrafficSecrets
         get() = checkNotNull(state.handshakeTrafficSecrets) { "Handshake secrets are not available yet" }
 
@@ -25,77 +24,115 @@ internal class Tls13ServerHandshake(
         get() = checkNotNull(state.applicationTrafficSecrets) { "Application secrets are not available yet" }
 
     val hasLegacySessionId: Boolean
-        get() = checkNotNull(state.clientHello) { "ClientHello has not been received" }.sessionId.isNotEmpty()
+        get() = checkNotNull(state.clientHelloLegacySessionId) { "ClientHello has not been received" }.remaining() > 0
 
-    fun reset() {
-        state.reset()
-        codec.reset()
+    private val pendingMessages = ArrayDeque<HandshakeMessage>()
+
+    /**
+     * Returns the next single complete handshake message, or null while more data is needed.
+     */
+    fun receiveFragment(fragment: ByteBuffer) {
+        pendingMessages.addAll(codec.feed(fragment))
     }
 
-    /** Returns the complete ClientHello message, or null while more data is needed. */
-    fun receiveClientHelloFragment(fragment: ByteArray): HandshakeMessage? =
-        singleMessage("ClientHello", codec.feedClientHello(fragment), codec.clientHelloPendingBytes)
-
-    /** Returns the next complete post-ClientHello message, or null while more data is needed. */
-    fun receiveFragment(fragment: ByteArray): HandshakeMessage? =
-        singleMessage("handshake message", codec.feed(fragment), codec.pendingBytes)
-
-    fun onClientHello(message: HandshakeMessage): ClientHello =
-        codec.parseClientHello(message).also { state.clientHello = it }
-
-    /** Cheap negotiation only: no key generation, so a failure can still fall back to the real site. */
-    fun processClientHello() {
-        val hello = checkNotNull(state.clientHello) { "ClientHello has not been received" }
-        state.negotiated = negotiate(hello, profile)
-        state.transcript.update(hello.handshakeAndBody)
+    fun nextHandshakeMessage(): HandshakeMessage? {
+        return pendingMessages.removeFirstOrNull()
     }
 
-    /** Generates ServerHello and the encrypted flight, and derives handshake and application secrets. */
+    fun parseClientHello(message: HandshakeMessage): ClientHelloP =
+        codec.parseClientHello(message).also {
+            state.clientHelloLegacySessionId = it.sessionId.duplicate()
+            state.clientHelloX25519PubKey = it.clientX25519PubKey
+        }
+
+    /**
+     * Cheap negotiation only: no key generation, so a failure can still fall back to the real site.
+     */
+    fun processClientHello(clientHello: ClientHelloP) {
+        state.negotiated = negotiate(clientHello, profile)
+        state.transcript.update(clientHello.encodedMessage.buffer)
+    }
+
+    /**
+     * Generates ServerHello and the encrypted flight, and derives handshake and application secrets.
+     */
     fun buildServerFlight(
         encryptedExtensions: EncryptedExtensionsData,
         certificate: CertificateData,
         serverHelloExtensionOrder: List<Int>,
     ): ServerFlight {
-        val hello = checkNotNull(state.clientHello) { "ClientHello has not been received" }
+        val chSessionId = checkNotNull(state.clientHelloLegacySessionId) { "ClientHello has not been received" }.duplicate()
+        val chPubKey = checkNotNull(state.clientHelloX25519PubKey) {
+            "ClientHello has not been received or not contains X25519 public key"
+        }
         val negotiated = checkNotNull(state.negotiated) { "Parameters have not been negotiated" }
-        val suite = negotiated.cipherSuite
+        val cipherSuite = negotiated.cipherSuite
         val transcript = state.transcript
 
-        val serverHello = newServerHello(hello, negotiated)
-        val serverHelloBytes = codec.encodeServerHello(serverHello, serverHelloExtensionOrder)
-        transcript.update(serverHelloBytes)
+        val (spk, serverHello) = newServerHelloWithNegotiatedParam(chSessionId, negotiated, profile.allocator)
+        val sharedSecret = calcSharedSecret(spk, chPubKey)
+        val serverHelloBuf = serverHello.use {
+            codec.encodeServerHello(serverHello, serverHelloExtensionOrder)
+        }
+        val encodedHandshakeMessages = ArrayList<TlsByteBuf>(4)
+        var allEncodedHandshake: TlsByteBuf? = null
+        try {
+            transcript.update(serverHelloBuf.buffer)
 
-        val keySchedule = Tls13KeySchedule(suite)
-        keySchedule.deriveEarlySecret()
-        keySchedule.deriveHandshakeSecret(checkNotNull(serverHello.sharedSecret))
-        val handshakeSecrets = keySchedule.handshakeTrafficSecrets(transcript.hash(suite))
+            val keySchedule = Tls13KeySchedule(cipherSuite)
+            keySchedule.deriveEarlySecret()
+            keySchedule.deriveHandshakeSecret(sharedSecret)
+            val handshakeSecrets = keySchedule.handshakeTrafficSecrets(transcript.hash(cipherSuite))
 
-        val extensionsBytes = codec.encodeEncryptedExtensions(encryptedExtensions)
-        transcript.update(extensionsBytes)
-        val certificateBytes = codec.encodeCertificate(certificate)
-        transcript.update(certificateBytes)
-        val certificateVerifyBytes = codec.encodeCertificateVerify(certificate, transcript.hash(suite))
-        transcript.update(certificateVerifyBytes)
-        val finishedBytes = codec.encodeFinished(
-            keySchedule.finishedVerifyData(handshakeSecrets.serverHandshakeTrafficSecret, transcript.hash(suite))
-        )
-        transcript.update(finishedBytes)
+            encodedHandshakeMessages += codec.encodeEncryptedExtensions(encryptedExtensions)
+            transcript.update(encodedHandshakeMessages.last().buffer)
+            encodedHandshakeMessages += codec.encodeCertificate(certificate)
+            transcript.update(encodedHandshakeMessages.last().buffer)
+            encodedHandshakeMessages += codec.encodeCertificateVerify(certificate, transcript.hash(cipherSuite))
+            transcript.update(encodedHandshakeMessages.last().buffer)
+            encodedHandshakeMessages += codec.encodeFinished(
+                keySchedule.finishedVerifyData(
+                    handshakeSecrets.serverHandshakeTrafficSecret,
+                    transcript.hash(cipherSuite)
+                )
+            )
+            transcript.update(encodedHandshakeMessages.last().buffer)
 
-        val serverFinishedHash = transcript.hash(suite)
-        keySchedule.deriveMasterSecret()
+            val serverFinishedHash = transcript.hash(cipherSuite)
+            keySchedule.deriveMasterSecret()
 
-        state.keySchedule = keySchedule
-        state.handshakeTrafficSecrets = handshakeSecrets
-        state.applicationTrafficSecrets = keySchedule.applicationTrafficSecrets(serverFinishedHash)
-        state.serverFinishedTranscriptHash = serverFinishedHash
+            val totalLength = encodedHandshakeMessages.sumOf { it.buffer.remaining().toLong() }
+            allEncodedHandshake = profile.allocator.allocate(totalLength.toInt()).bufferApply {
+                encodedHandshakeMessages.removeIf { tlsByteBuf ->
+                    tlsByteBuf.use {
+                        put(it.buffer)
+                    }
+                    true
+                }
+                rewind()
+            }
+            encodedHandshakeMessages.clear()
 
-        return ServerFlight(
-            serverHello = serverHelloBytes,
-            encodedHandshakes = extensionsBytes + certificateBytes + certificateVerifyBytes + finishedBytes,
-        )
+            state.keySchedule = keySchedule
+            state.handshakeTrafficSecrets = handshakeSecrets
+            state.applicationTrafficSecrets = keySchedule.applicationTrafficSecrets(serverFinishedHash)
+            state.serverFinishedTranscriptHash = serverFinishedHash
+
+            return ServerFlight(
+                serverHello = serverHelloBuf,
+                allEncodedHandshake = allEncodedHandshake,
+            )
+        } catch (e: Exception) {
+            serverHelloBuf.close()
+            encodedHandshakeMessages.forEach { it.close() }
+            allEncodedHandshake?.close()
+            throw e
+        }
     }
 
-    /** Verifies the client Finished and appends it to the transcript. Throws if it does not verify. */
+    /**
+     * Verifies the client Finished and appends it to the transcript. Throws if it does not verify.
+     */
     fun onClientFinished(message: HandshakeMessage) {
         val keySchedule = checkNotNull(state.keySchedule) { "Server flight has not been built" }
         val negotiated = checkNotNull(state.negotiated) { "Parameters have not been negotiated" }
@@ -106,25 +143,25 @@ internal class Tls13ServerHandshake(
             verifyData,
         )
         if (!verified) throw ClientFinishedVerificationFailedException()
-        state.transcript.update(message.encodedBytes)
+        state.transcript.update(message.encodedMessage.buffer)
     }
 
-    fun onKeyUpdate(message: HandshakeMessage): KeyUpdate = codec.parseKeyUpdate(message)
+    fun parseKeyUpdate(message: HandshakeMessage): KeyUpdate = codec.parseKeyUpdate(message)
 
-    fun encodeKeyUpdate(requestPeer: Boolean): ByteArray = codec.encodeKeyUpdate(requestPeer)
+    fun encodeKeyUpdate(requestPeer: Boolean): TlsByteBuf = codec.encodeKeyUpdate(requestPeer)
 
-    /** Next generation of [current] traffic keys; the record layer decides when to switch to it. */
+    /**
+     * Next generation of [current] traffic keys; the record layer decides when to switch to it.
+     */
     fun nextTrafficKeys(current: TrafficKeys): TrafficKeys =
         checkNotNull(state.keySchedule) { "Key schedule is not available yet" }.nextTrafficKeys(current)
 
-    /**
-     * A handshake message must not share a record with data that follows it under a key change (RFC 8446 section 5.1),
-     * so exactly one complete message with no trailing bytes is accepted per fragment.
-     */
-    private fun singleMessage(context: String, messages: List<HandshakeMessage>, pendingBytes: Int): HandshakeMessage? {
-        if (messages.size > 1 || (messages.isNotEmpty() && pendingBytes != 0)) {
-            throw UnexpectedExtraHandshakeDataException(context)
+    fun release() {
+        state.release()
+        codec.release()
+        pendingMessages.removeIf {
+            it.close()
+            true
         }
-        return messages.singleOrNull()
     }
 }

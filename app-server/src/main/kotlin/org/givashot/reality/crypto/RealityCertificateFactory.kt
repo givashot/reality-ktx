@@ -1,5 +1,6 @@
 package org.givashot.reality.crypto
 
+import org.givashot.tls.buffer.TlsByteBufAllocator
 import org.givashot.tls.crypto.globalSecureRandom
 import org.givashot.tls.crypto.tlsMac
 import org.givashot.tls.handshake.CertificateData
@@ -52,7 +53,8 @@ private val tmpCertKey: TempCertKey by lazy {
     val rawPublic = pubEncoded.copyOfRange(pubEncoded.size - ED25519_KEY_SIZE_BYTES, pubEncoded.size)
 
     val serialNumber = BigInteger(159, globalSecureRandom)
-    val notBeforeMillis = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(1 + globalSecureRandom.nextInt(30).toLong())
+    val notBeforeMillis =
+        System.currentTimeMillis() - TimeUnit.DAYS.toMillis(1 + globalSecureRandom.nextInt(30).toLong())
     val notAfterMillis = notBeforeMillis + TimeUnit.DAYS.toMillis(90)
 
     val tbsCert = derSequence(
@@ -90,17 +92,21 @@ private val tmpCertKey: TempCertKey by lazy {
 
 fun applyAuthKeySignature(
     authKey: ByteArray,
+    allocator: TlsByteBufAllocator
 ): CertificateData {
     require(authKey.isNotEmpty()) { "AuthKey cannot be empty" }
-
-    val cert = tmpCertKey.signedCert.copyOf()
-    val mac = tlsMac("HmacSHA512")
-    mac.init(SecretKeySpec(authKey, "HmacSHA512"))
-    mac.update(tmpCertKey.publicKey)
-    val hmac = mac.doFinal()
-
-    System.arraycopy(hmac, 0, cert, cert.size - ED25519_SIGNATURE_SIZE_BYTES, ED25519_SIGNATURE_SIZE_BYTES)
-
+    val hmac = tlsMac("HmacSHA512").run {
+        init(SecretKeySpec(authKey, "HmacSHA512"))
+        update(tmpCertKey.publicKey)
+        doFinal()
+    }
+    require(hmac.size == ED25519_SIGNATURE_SIZE_BYTES) { "Unexpected HMAC length: ${hmac.size}" }
+    val signedCert = tmpCertKey.signedCert
+    val cert = allocator.allocate(signedCert.size).bufferApply {
+        put(signedCert, 0, signedCert.size - ED25519_SIGNATURE_SIZE_BYTES)
+        put(hmac)
+        rewind()
+    }
     return CertificateData(
         certificateChain = listOf(cert),
         privateKey = tmpCertKey.privateKey,
@@ -119,6 +125,7 @@ private fun derTlv(tag: Int, content: ByteArray): ByteArray {
             out.write(0x81)
             out.write(len)
         }
+
         else -> {
             out.write(0x82)
             out.write((len ushr 8) and 0xFF)

@@ -1,17 +1,18 @@
 package org.givashot.reality.fallback
 
 import io.netty.buffer.ByteBuf
-import io.netty.buffer.ByteBufUtil
 import io.netty.channel.ChannelDuplexHandler
 import io.netty.channel.ChannelHandlerContext
 import io.netty.channel.ChannelPromise
+import org.givashot.reality.buffer.NettyTlsByteBufAllocator
 import org.givashot.tls.constant.TLS_CONTENT_TYPE_APPLICATION_DATA
 import org.givashot.tls.constant.TLS_CONTENT_TYPE_HANDSHAKE
 import org.givashot.tls.constant.TLS_HANDSHAKE_CONTENT_TYPE_SERVER_HELLO
 import org.givashot.tls.handshake.HandshakeMessageDecoder
 import org.givashot.tls.handshake.parseServerHello
+import org.givashot.tls.record.TlsRecord
 import org.givashot.tls.record.TlsRecordDecoder
-import org.givashot.tls.record.TlsRecordMessage
+import java.nio.ByteBuffer
 
 /**
  * Passively observes the TLS records of a connection without consuming or modifying any bytes.
@@ -21,10 +22,10 @@ import org.givashot.tls.record.TlsRecordMessage
  */
 internal class RecordSniffingHandler : ChannelDuplexHandler() {
 
-    private val inboundDecoder = TlsRecordDecoder()
-    private val outboundDecoder = TlsRecordDecoder()
-    private val handshakeDecoder = HandshakeMessageDecoder()
-    private val applicationDataLengths = mutableListOf<Int>()
+    private lateinit var inboundDecoder: TlsRecordDecoder
+    private lateinit var outboundDecoder: TlsRecordDecoder
+    private lateinit var handshakeDecoder: HandshakeMessageDecoder
+    private val applicationDataPayloadLengths = mutableListOf<Int>()
 
     @Volatile
     var serverHelloExtensionOrder: List<Int>? = null
@@ -33,12 +34,26 @@ internal class RecordSniffingHandler : ChannelDuplexHandler() {
     @Volatile
     private var capturingDone = false
 
-    val applicationDataRecordLengths: List<Int>
-        get() = applicationDataLengths.toList()
+    val applicationDataRecordPayloadLengths: List<Int>
+        get() = applicationDataPayloadLengths.toList()
+
+    override fun handlerAdded(ctx: ChannelHandlerContext) {
+        val allocator = NettyTlsByteBufAllocator(ctx.alloc())
+        inboundDecoder = TlsRecordDecoder(allocator)
+        outboundDecoder = TlsRecordDecoder(allocator)
+        handshakeDecoder = HandshakeMessageDecoder(allocator)
+    }
 
     override fun channelRead(ctx: ChannelHandlerContext, msg: Any) {
         if (!capturingDone && msg is ByteBuf) {
-            sniff { inboundDecoder.feed(ByteBufUtil.getBytes(msg)).forEach(::onInboundRecord) }
+            sniff {
+                val tlsRecords = inboundDecoder.feed(msg.nioBuffer())
+                try {
+                    tlsRecords.forEach(::onInboundRecord)
+                } finally {
+                    tlsRecords.forEach { it.close() }
+                }
+            }
         }
         ctx.fireChannelRead(msg)
     }
@@ -46,26 +61,44 @@ internal class RecordSniffingHandler : ChannelDuplexHandler() {
     override fun write(ctx: ChannelHandlerContext, msg: Any, promise: ChannelPromise) {
         if (!capturingDone && msg is ByteBuf) {
             sniff {
-                val records = outboundDecoder.feed(ByteBufUtil.getBytes(msg))
-                if (records.any { it.contentType == TLS_CONTENT_TYPE_APPLICATION_DATA }) capturingDone = true
+                val records = outboundDecoder.feed(msg.nioBuffer())
+                try {
+                    if (records.any { it.contentType == TLS_CONTENT_TYPE_APPLICATION_DATA }) capturingDone = true
+                } finally {
+                    records.forEach { it.close() }
+                }
             }
         }
         ctx.write(msg, promise)
     }
 
-    private fun onInboundRecord(record: TlsRecordMessage) {
+    override fun channelInactive(ctx: ChannelHandlerContext?) {
+        super.channelInactive(ctx)
+        inboundDecoder.release()
+        outboundDecoder.release()
+        handshakeDecoder.release()
+    }
+
+    private fun onInboundRecord(record: TlsRecord) {
         when (record.contentType) {
-            TLS_CONTENT_TYPE_APPLICATION_DATA -> applicationDataLengths += record.payload.size
-            TLS_CONTENT_TYPE_HANDSHAKE -> if (serverHelloExtensionOrder == null) onHandshakeFragment(record.payload)
+            TLS_CONTENT_TYPE_APPLICATION_DATA -> applicationDataPayloadLengths += record.payloadLength
+            TLS_CONTENT_TYPE_HANDSHAKE -> {
+                if (serverHelloExtensionOrder == null) {
+                    onHandshakeFragment(record.payload)
+                }
+            }
         }
     }
 
-    private fun onHandshakeFragment(fragment: ByteArray) {
-        val serverHello = handshakeDecoder.feed(fragment)
-            .firstOrNull { it.type == TLS_HANDSHAKE_CONTENT_TYPE_SERVER_HELLO }
-            ?: return
-        serverHelloExtensionOrder = serverHello.parseServerHello().extensionOrder
-        handshakeDecoder.reset()
+    private fun onHandshakeFragment(fragment: ByteBuffer) {
+        val messages = handshakeDecoder.feed(fragment)
+        try {
+            val serverHello = messages.firstOrNull { it.type == TLS_HANDSHAKE_CONTENT_TYPE_SERVER_HELLO }
+                ?: return
+            serverHelloExtensionOrder = serverHello.parseServerHello().extensionOrder
+        } finally {
+            messages.forEach { it.close() }
+        }
     }
 
     // Non-TLS or malformed bytes end the sniffing; the pipeline itself must never be affected.

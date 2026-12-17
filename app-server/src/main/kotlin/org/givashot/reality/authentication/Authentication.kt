@@ -1,12 +1,16 @@
 package org.givashot.reality.authentication
 
+import io.netty.buffer.ByteBufUtil
 import org.givashot.reality.config.RealityConfig
-import org.givashot.reality.ext.toHexByteArrayPadded
-import org.givashot.reality.crypto.ByteArrayKey
 import org.givashot.reality.crypto.RealityCrypto
+import org.givashot.reality.ext.toHexByteArrayPadded
+import org.givashot.tls.buffer.TlsByteBufAllocator
 import org.givashot.tls.crypto.calcSharedSecret
-import org.givashot.tls.handshake.ClientHello
 import org.givashot.tls.crypto.x25519PrivateKeyFromBase64
+import org.givashot.tls.ext.read2ByteArray
+import org.givashot.tls.ext.read2Slice
+import org.givashot.tls.ext.skip
+import org.givashot.tls.handshake.ClientHelloP
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.abs
@@ -28,39 +32,44 @@ class Authenticator(
         ?.let(::x25519PrivateKeyFromBase64) ?: throw IllegalArgumentException("private key is missing")
 
     private val expectedShortIds = realityConfig.shortIds.map {
-        ByteArrayKey(it.toHexByteArrayPadded())
+        ByteBuffer.wrap(it.toHexByteArrayPadded()).asReadOnlyBuffer()
     }.toTypedArray()
 
     private val allowedClockSkewSeconds = realityConfig.allowedClockSkewSeconds
 
-    fun doAuth(clientHello: ClientHello): AuthResult {
+    fun doAuth(clientHello: ClientHelloP, allocator: TlsByteBufAllocator): AuthResult {
         var authFailed = true
         var authKey: ByteArray? = null
         var failedReason: String? = null
         try {
             val sni = clientHello.sni ?: throw Exception("sni is missing")
             if (sni in acceptableSnis) {
-                val clientPK = clientHello.clientPubKey ?: throw Exception("Client public key is missing")
+                val clientPK = clientHello.clientX25519PubKey ?: throw Exception("Client public key is missing")
                 val sharedSecret = calcSharedSecret(serverPrivateKey, clientPK)
                 authKey = RealityCrypto.calculateAuthKey(sharedSecret, clientHello.random)
-                val plaintext = RealityCrypto.decryptSessionId(
-                    authKey = authKey,
-                    clientHello = clientHello,
-                )
-                val timestamp = ByteBuffer.wrap(plaintext, 4, 4).order(ByteOrder.BIG_ENDIAN).int.toLong() and 0xffffffffL
-                val nowSeconds = System.currentTimeMillis() / 1000
-                if (abs(nowSeconds - timestamp) <= allowedClockSkewSeconds) {
-                    val shortId = plaintext.copyOfRange(8, 16)
-                    if (expectedShortIds.isEmpty()
-                        || ByteArrayKey(shortId) in expectedShortIds
-                    ) {
-                        // auth success
-                        authFailed = false
+                RealityCrypto.decryptSessionId(
+                    authKey,
+                    clientHello,
+                    allocator
+                ).bufferUse {
+                    order(ByteOrder.BIG_ENDIAN)
+                    skip(4)
+                    val timestamp = getInt().toLong() and 0xffffffffL
+                    val shortId = read2Slice(8)
+                    val nowSeconds = System.currentTimeMillis() / 1000
+                    if (abs(nowSeconds - timestamp) <= allowedClockSkewSeconds) {
+                        if (expectedShortIds.isEmpty()
+                            || shortId in expectedShortIds
+                        ) {
+                            // auth success
+                            authFailed = false
+                        } else {
+                            failedReason =
+                                "short ${ByteBufUtil.hexDump(shortId.read2ByteArray())} not in expectedShortIds"
+                        }
                     } else {
-                        failedReason = "short ${shortId.contentToString()} not in expectedShortIds"
+                        failedReason = "timestamp exceeds the allowed skew range"
                     }
-                } else {
-                    failedReason = "timestamp exceeds the allowed skew range"
                 }
             } else {
                 failedReason = "sni $sni not in acceptableSnis: ${acceptableSnis.contentToString()}"

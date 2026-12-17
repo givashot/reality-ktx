@@ -1,8 +1,12 @@
 package org.givashot.reality.crypto
 
+import org.givashot.tls.buffer.TlsByteBuf
+import org.givashot.tls.buffer.TlsByteBufAllocator
 import org.givashot.tls.crypto.tlsCipher
 import org.givashot.tls.crypto.tlsMac
-import org.givashot.tls.handshake.ClientHello
+import org.givashot.tls.ext.slice2ByteArray
+import org.givashot.tls.handshake.ClientHelloP
+import java.nio.ByteBuffer
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -10,27 +14,34 @@ import javax.crypto.spec.SecretKeySpec
 object RealityCrypto {
     private val label = "REALITY".toByteArray(Charsets.US_ASCII)
 
-    fun calculateAuthKey(sharedSecret: ByteArray, clientHelloRandom: ByteArray): ByteArray {
-        require(clientHelloRandom.size == 32) { "ClientHello random must be 32 bytes" }
-        return hkdfSha256(sharedSecret, clientHelloRandom.copyOfRange(0, 20), label, 32)
+    fun calculateAuthKey(sharedSecret: ByteArray, clientHelloRandom: ByteBuffer): ByteArray {
+        require(clientHelloRandom.remaining() == 32) { "ClientHello random must be 32 bytes" }
+        return hkdfSha256(sharedSecret, clientHelloRandom.slice2ByteArray(len = 20), label, 32)
     }
 
     fun decryptSessionId(
         authKey: ByteArray,
-        clientHello: ClientHello,
-    ): ByteArray {
-        require(authKey.size == 32 && clientHello.sessionId.size == 32)
-        val nonce = clientHello.random.copyOfRange(20, 32)
+        clientHello: ClientHelloP,
+        allocator: TlsByteBufAllocator
+    ): TlsByteBuf {
+        require(authKey.size == 32 && clientHello.sessionId.remaining() == 32)
+        val nonce = clientHello.random.slice2ByteArray(20, 12)
         val cipher = tlsCipher("AES/GCM/NoPadding")
         cipher.init(
             Cipher.DECRYPT_MODE,
             SecretKeySpec(authKey, "AES"),
             GCMParameterSpec(128, nonce),
         )
-        cipher.updateAAD(clientHello.aadWithZeroedSessionId())
-        val plaintext = cipher.doFinal(clientHello.sessionId)
-        require(plaintext.size == 16) { "Plaintext must be 16 bytes" }
-        return plaintext
+        val zeroSessionIdByteBuf = clientHello.aadWithZeroedSessionId(allocator)
+        return zeroSessionIdByteBuf.use {
+            cipher.updateAAD(zeroSessionIdByteBuf.buffer)
+            val ciphertext = clientHello.sessionId.duplicate()
+            allocator.allocate(cipher.getOutputSize(ciphertext.remaining())).bufferApply {
+                val plaintextLength = cipher.doFinal(ciphertext, this)
+                require(plaintextLength == 16) { "Plaintext must be 16 bytes" }
+                rewind()
+            }
+        }
     }
 
     fun hkdfSha256(ikm: ByteArray, salt: ByteArray, info: ByteArray, length: Int): ByteArray {

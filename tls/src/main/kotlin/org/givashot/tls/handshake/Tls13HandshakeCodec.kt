@@ -1,164 +1,181 @@
 package org.givashot.tls.handshake
 
+import org.givashot.tls.buffer.TlsByteBuf
+import org.givashot.tls.buffer.TlsByteBufAllocator
 import org.givashot.tls.connection.DecodeErrorException
 import org.givashot.tls.connection.IllegalParameterException
 import org.givashot.tls.constant.*
-import org.givashot.tls.ext.writeUint16
-import org.givashot.tls.ext.writeUint24
-import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.security.Signature
 
 /**
  * TLS 1.3 handshake wire format: message framing, cross-record reassembly, and encoding/decoding of message bodies.
  * Holds nothing but reassembly buffers. Knows nothing about states, secrets, transcripts or keys.
  */
-internal class Tls13HandshakeCodec {
-    private val clientHelloDecoder = HandshakeMessageDecoder(TLS_HANDSHAKE_MAX_CLIENT_HELLO_LENGTH)
-    private val decoder = HandshakeMessageDecoder()
+internal class Tls13HandshakeCodec(private val allocator: TlsByteBufAllocator) {
 
-    val clientHelloPendingBytes: Int get() = clientHelloDecoder.bufferedByteCount
-    val pendingBytes: Int get() = decoder.bufferedByteCount
-
-    fun feedClientHello(fragment: ByteArray): List<HandshakeMessage> = reassemble(clientHelloDecoder, fragment)
-
-    fun feed(fragment: ByteArray): List<HandshakeMessage> = reassemble(decoder, fragment)
-
-    fun reset() {
-        clientHelloDecoder.reset()
-        decoder.reset()
+    private companion object {
+        val CERTIFICATE_VERIFY_PADDING = ByteArray(64) { 0x20 }
+        val SERVER_CERTIFICATE_VERIFY_CONTEXT = "TLS 1.3, server CertificateVerify".toByteArray(Charsets.US_ASCII)
     }
 
-    /** Parses a complete ClientHello handshake message (4-byte header included). */
-    fun parseClientHello(message: HandshakeMessage): ClientHello = message.parseClientHello()
+    private val decoder = HandshakeMessageDecoder(allocator)
 
-    /** Returns the verify_data, which must be exactly [verifyDataLength] bytes (the hash length of the suite). */
-    fun parseFinished(message: HandshakeMessage, verifyDataLength: Int): ByteArray {
-        if (message.body.size != verifyDataLength) {
+    fun feed(fragment: ByteBuffer): List<HandshakeMessage> = decoder.feed(fragment)
+
+    fun release() {
+        decoder.release()
+    }
+
+    /**
+     * Parses a complete ClientHello handshake message (4-byte header included).
+     */
+    fun parseClientHello(message: HandshakeMessage): ClientHelloP = message.parse2ClientHello()
+
+    /**
+     * Returns the verify_data, which must be exactly [verifyDataLength] bytes (the hash length of the suite).
+     */
+    fun parseFinished(message: HandshakeMessage, verifyDataLength: Int): ByteBuffer {
+        if (message.body.remaining() != verifyDataLength) {
             throw DecodeErrorException(
-                "Malformed Finished: verify_data must be $verifyDataLength bytes, got ${message.body.size}"
+                "Malformed Finished: verify_data must be $verifyDataLength bytes, got ${message.body.remaining()}"
             )
         }
         return message.body
     }
 
     fun parseKeyUpdate(message: HandshakeMessage): KeyUpdate {
-        if (message.body.size != 1) {
+        if (message.body.remaining() != 1) {
             throw DecodeErrorException("Malformed KeyUpdate: body must contain exactly one byte")
         }
-        val requestUpdate = message.body[0].toInt() and 0xFF
+        val requestUpdate = message.body.get().toInt() and 0xFF
         if (requestUpdate != TLS_HANDSHAKE_KEY_UPDATE_NOT_REQUESTED && requestUpdate != TLS_HANDSHAKE_KEY_UPDATE_REQUESTED) {
             throw IllegalParameterException("KeyUpdate has an invalid request value: $requestUpdate")
         }
         return KeyUpdate(requestUpdate)
     }
 
-    fun encodeServerHello(serverHello: ServerHello, extensionOrder: List<Int> = serverHello.extensionOrder): ByteArray {
+    fun encodeServerHello(
+        serverHello: ServerHello,
+        extensionOrder: List<Int> = serverHello.extensionOrder
+    ): TlsByteBuf {
+        serverHello.checkOutboundServerHello()
         val typesInOrder = if (extensionOrder.isEmpty()) {
             serverHello.extensions.keys
         } else {
             extensionOrder.distinct().filter { it in serverHello.extensions } +
                     serverHello.extensions.keys.filter { it !in extensionOrder }
         }
-        val extensions = ByteArrayOutputStream()
-        typesInOrder.forEach { type ->
-            require(type in 0..0xFFFF) { "ServerHello extension type is invalid" }
-            val data = checkNotNull(serverHello.extensions[type])
-            require(data.size <= 0xFFFF)
-            extensions.writeUint16(type)
-            extensions.writeUint16(data.size)
-            extensions.write(data)
+        var extensionsLength = 0L
+        serverHello.extensions.values.forEach { data ->
+            extensionsLength += 4L + data.buffer.remaining()
         }
-        require(extensions.size() <= 0xFFFF) { "ServerHello extensions are too large" }
-
-        val body = ByteArrayOutputStream()
         val sessionId = serverHello.sessionId
-        require(sessionId.size <= 32) { "ServerHello session ID is too large" }
-        require(serverHello.random.size == 32) { "ServerHello random must be 32 bytes" }
-        body.writeUint16(serverHello.legacyVersion)
-        body.write(serverHello.random)
-        body.write(sessionId.size)
-        body.write(sessionId)
-        body.writeUint16(serverHello.cipherSuite)
-        body.write(0)
-        body.writeUint16(extensions.size())
-        body.write(extensions.toByteArray())
-        return tlsHandshakeMessage(TLS_HANDSHAKE_CONTENT_TYPE_SERVER_HELLO, body.toByteArray())
-    }
-
-    fun encodeEncryptedExtensions(data: EncryptedExtensionsData): ByteArray {
-        val extensions = data.extensions
-        val extensionBytes = ByteArrayOutputStream()
-        extensions.forEach { (type, data) ->
-            require(type in 0..0xFFFF && data.size <= 0xFFFF)
-            extensionBytes.writeUint16(type)
-            extensionBytes.writeUint16(data.size)
-            extensionBytes.write(data)
+        val bodyLength = 2 + 32 + 1 + sessionId.remaining() + 2 + 1 + 2 + extensionsLength.toInt()
+        return tlsHandshakeMessage(TLS_HANDSHAKE_CONTENT_TYPE_SERVER_HELLO, bodyLength) { body ->
+            body.putShort(serverHello.legacyVersion.toShort())
+            body.put(serverHello.random.buffer)
+            body.put(sessionId.remaining().toByte())
+            body.put(sessionId)
+            body.putShort(serverHello.cipherSuite.toShort())
+            body.put(0)
+            body.putShort(extensionsLength.toShort())
+            typesInOrder.forEach { type ->
+                val data = checkNotNull(serverHello.extensions[type])
+                body.putShort(type.toShort())
+                body.putShort(data.buffer.remaining().toShort())
+                body.put(data.buffer)
+            }
         }
-        require(extensionBytes.size() <= 0xFFFF) { "EncryptedExtensions is too large" }
-        val body = ByteArrayOutputStream()
-        body.writeUint16(extensionBytes.size())
-        body.write(extensionBytes.toByteArray())
-        return tlsHandshakeMessage(TLS_HANDSHAKE_CONTENT_TYPE_ENCRYPTED_EXTENSIONS, body.toByteArray())
     }
 
-    fun encodeCertificate(certificateData: CertificateData): ByteArray {
+    fun encodeEncryptedExtensions(data: EncryptedExtensionsData): TlsByteBuf {
+        var extensionsLength = 0L
+        data.extensions.values.forEach { extensionData ->
+            extensionsLength += 4L + extensionData.buffer.remaining()
+        }
+        val bodyLength = 2 + extensionsLength.toInt()
+        return tlsHandshakeMessage(TLS_HANDSHAKE_CONTENT_TYPE_ENCRYPTED_EXTENSIONS, bodyLength) { body ->
+            body.putShort(extensionsLength.toShort())
+            data.extensions.forEach { (type, extensionData) ->
+                body.putShort(type.toShort())
+                body.putShort(extensionData.buffer.remaining().toShort())
+                body.put(extensionData.buffer)
+            }
+        }
+    }
+
+    fun encodeCertificate(certificateData: CertificateData): TlsByteBuf {
         require(certificateData.certificateChain.isNotEmpty())
-        val certificateList = ByteArrayOutputStream()
+        var certificateListLength = 0L
         certificateData.certificateChain.forEach { certificate ->
-            require(certificate.size <= 0xFFFFFF)
-            certificateList.writeUint24(certificate.size)
-            certificateList.write(certificate)
-            certificateList.writeUint16(0)
+            certificateListLength += 5L + certificate.buffer.remaining()
         }
-        require(certificateList.size() <= 0xFFFFFF) { "Certificate list is too large" }
-        val body = ByteArrayOutputStream()
-        body.write(0)
-        body.writeUint24(certificateList.size())
-        body.write(certificateList.toByteArray())
-        return tlsHandshakeMessage(TLS_HANDSHAKE_CONTENT_TYPE_CERTIFICATE, body.toByteArray())
+        val bodyLength = (4L + certificateListLength).toInt()
+        return tlsHandshakeMessage(TLS_HANDSHAKE_CONTENT_TYPE_CERTIFICATE, bodyLength) { body ->
+            body.put(0)
+            body.put((certificateListLength ushr 16).toByte())
+            body.put((certificateListLength ushr 8).toByte())
+            body.put(certificateListLength.toByte())
+            certificateData.certificateChain.forEach { certificate ->
+                val size = certificate.buffer.remaining()
+                body.put((size ushr 16).toByte())
+                body.put((size ushr 8).toByte())
+                body.put(size.toByte())
+                body.put(certificate.buffer)
+                body.putShort(0)
+            }
+        }
     }
 
-    fun encodeCertificateVerify(certificate: CertificateData, transcriptHash: ByteArray): ByteArray {
-        val signatureInput = ByteArray(64) { 0x20 } +
-                "TLS 1.3, server CertificateVerify".toByteArray(Charsets.US_ASCII) +
-                byteArrayOf(0) + transcriptHash
+    fun encodeCertificateVerify(certificate: CertificateData, transcriptHash: ByteArray): TlsByteBuf {
+        require(certificate.signatureScheme in 0..0xFFFF)
         val signer = Signature.getInstance(certificate.jcaSignatureAlgorithm)
         signer.initSign(certificate.privateKey)
-        signer.update(signatureInput)
+        signer.update(CERTIFICATE_VERIFY_PADDING)
+        signer.update(SERVER_CERTIFICATE_VERIFY_CONTEXT)
+        signer.update(0b0)
+        signer.update(transcriptHash)
         val signature = signer.sign()
-        val body = ByteArrayOutputStream()
-        body.writeUint16(certificate.signatureScheme)
-        require(signature.size <= 0xFFFF)
-        body.writeUint16(signature.size)
-        body.write(signature)
-        return tlsHandshakeMessage(TLS_HANDSHAKE_CONTENT_TYPE_CERTIFICATE_VERIFY, body.toByteArray())
-    }
-
-    fun encodeFinished(verifyData: ByteArray): ByteArray {
-        return tlsHandshakeMessage(type = TLS_HANDSHAKE_CONTENT_TYPE_FINISH, body = verifyData)
-    }
-
-    fun encodeKeyUpdate(requestPeer: Boolean): ByteArray =
-        tlsHandshakeMessage(
-            TLS_HANDSHAKE_CONTENT_TYPE_KEY_UPDATE,
-            byteArrayOf(if (requestPeer) 1 else 0),
-        )
-
-    private fun reassemble(decoder: HandshakeMessageDecoder, fragment: ByteArray): List<HandshakeMessage> =
-        try {
-            decoder.feed(fragment)
-        } catch (_: IllegalArgumentException) {
-            throw DecodeErrorException("Handshake message exceeds the maximum size")
+        val bodyLength = 4 + signature.size
+        return tlsHandshakeMessage(TLS_HANDSHAKE_CONTENT_TYPE_CERTIFICATE_VERIFY, bodyLength) { body ->
+            body.putShort(certificate.signatureScheme.toShort())
+            body.putShort(signature.size.toShort())
+            body.put(signature)
         }
+    }
 
-    private fun tlsHandshakeMessage(type: Int, body: ByteArray): ByteArray {
-        require(type in 0..255 && body.size <= 0xFFFFFF)
-        return byteArrayOf(
-            type.toByte(),
-            (body.size ushr 16).toByte(),
-            (body.size ushr 8).toByte(),
-            body.size.toByte(),
-        ) + body
+    fun encodeFinished(verifyData: ByteArray): TlsByteBuf {
+        return tlsHandshakeMessage(TLS_HANDSHAKE_CONTENT_TYPE_FINISH, verifyData.size) {
+            it.put(verifyData)
+        }
+    }
+
+    fun encodeKeyUpdate(requestPeer: Boolean): TlsByteBuf {
+        return tlsHandshakeMessage(TLS_HANDSHAKE_CONTENT_TYPE_KEY_UPDATE, 1) { body ->
+            body.put(if (requestPeer) 1 else 0)
+        }
+    }
+
+    private fun tlsHandshakeMessage(
+        handshakeType: Int,
+        bodyLength: Int,
+        writeBody: (ByteBuffer) -> Unit,
+    ): TlsByteBuf {
+        checkOutboundMessage(handshakeType, bodyLength)
+        return allocator.allocate(TLS_HANDSHAKE_HEADER_LENGTH + bodyLength).tryBufferApply {
+            order(ByteOrder.BIG_ENDIAN)
+            put(handshakeType.toByte())
+            put((bodyLength ushr 16).toByte())
+            put((bodyLength ushr 8).toByte())
+            put(bodyLength.toByte())
+            writeBody(this)
+            check(position() == TLS_HANDSHAKE_HEADER_LENGTH + bodyLength) {
+                "Handshake body encoder wrote an unexpected number of bytes"
+            }
+            rewind()
+        }
     }
 
 }

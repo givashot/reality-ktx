@@ -1,16 +1,24 @@
 package org.givashot.tls.handshake
 
 import org.givashot.tls.ServerProfile
+import org.givashot.tls.buffer.TlsByteBuf
+import org.givashot.tls.buffer.TlsByteBufAllocator
 import org.givashot.tls.connection.NegotiationFailedException
 import org.givashot.tls.constant.TLS_HANDSHAKE_EXTENSION_KEY_SHARE_KEY
 import org.givashot.tls.constant.TLS_HANDSHAKE_EXTENSION_SUPPORTED_VERSIONS_KEY
 import org.givashot.tls.constant.TLS_VERSION_1_2
-import org.givashot.tls.crypto.*
+import org.givashot.tls.crypto.CipherSuite
+import org.givashot.tls.crypto.deriveX25519PublicKey
+import org.givashot.tls.crypto.generateX25519PrivateKey
+import org.givashot.tls.crypto.globalSecureRandom
 import org.givashot.tls.ext.writeUint16
-import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
-/** Cheap, crypto-free negotiation. Failure means the ClientHello is not for us. */
-internal fun negotiate(clientHello: ClientHello, profile: ServerProfile): NegotiatedParameters {
+/**
+ * Cheap, crypto-free negotiation. Failure means the ClientHello is not for us.
+ */
+internal fun negotiate(clientHello: ClientHelloP, profile: ServerProfile): NegotiatedParameters {
     if (!clientHello.supportsTls13) {
         throw NegotiationFailedException("Client does not support TLS 1.3")
     }
@@ -22,42 +30,77 @@ internal fun negotiate(clientHello: ClientHello, profile: ServerProfile): Negoti
         ServerProfile.CipherSelectionMode.SERVER_PREFERENCE ->
             profile.cipherSuites.firstOrNull { it in clientSuites }
     } ?: throw NegotiationFailedException("No mutually supported TLS 1.3 cipher suite")
-    if (clientHello.clientPubKey == null) {
+    if (clientHello.clientX25519PubKey == null) {
         throw NegotiationFailedException("Client X25519 key share is missing")
     }
     return NegotiatedParameters(cipherSuite = CipherSuite.fromId(cipherSuiteId))
 }
 
-/** Generates the ephemeral key, shared secret and ServerHello for an already negotiated ClientHello. */
-internal fun newServerHello(
-    clientHello: ClientHello,
-    negotiated: NegotiatedParameters,
-): ServerHello {
-    val clientPublicKey = checkNotNull(clientHello.clientPubKey) { "Client public key is missing" }
+/**
+ * Creates a new server hello with negotiated param
+ *
+ * @return a pair where first is server x25519 private key, second is ServerHello
+ */
+internal fun newServerHelloWithNegotiatedParam(
+    chSessionId: ByteBuffer,
+    negotiatedParameters: NegotiatedParameters,
+    allocator: TlsByteBufAllocator
+): Pair<ByteArray, ServerHello> {
     val serverPrivate = generateX25519PrivateKey()
     val serverPublicKey = serverPrivate.deriveX25519PublicKey()
 
-    val keyShareExt = ByteArrayOutputStream().apply {
-        writeUint16(negotiated.namedGroup)
+    val keyShareLength = 4 + serverPublicKey.size
+    val keyShareExt = allocator.allocate(keyShareLength).bufferApply {
+        order(ByteOrder.BIG_ENDIAN)
+        writeUint16(negotiatedParameters.namedGroup)
         writeUint16(serverPublicKey.size)
-        write(serverPublicKey)
-    }.toByteArray()
+        put(serverPublicKey)
+        rewind()
+    }
 
-    val supportedVersionsExt = ByteArrayOutputStream().apply {
-        writeUint16(negotiated.version)
-    }.toByteArray()
+    val supportedVersionsExt = allocator.allocate(2).bufferApply {
+        order(ByteOrder.BIG_ENDIAN)
+        writeUint16(negotiatedParameters.version)
+        rewind()
+    }
 
-    val serverExtensions = LinkedHashMap<Int, ByteArray>().apply {
+    val serverExtensions = LinkedHashMap<Int, TlsByteBuf>().apply {
         put(TLS_HANDSHAKE_EXTENSION_KEY_SHARE_KEY, keyShareExt)
         put(TLS_HANDSHAKE_EXTENSION_SUPPORTED_VERSIONS_KEY, supportedVersionsExt)
     }
 
-    return ServerHello(
+    return serverPrivate to ServerHello(
         legacyVersion = TLS_VERSION_1_2,
-        random = ByteArray(32).also(globalSecureRandom::nextBytes),
-        sessionId = clientHello.sessionId,
-        cipherSuite = negotiated.cipherSuite.id,
+        random = random32Bytes(allocator),
+        sessionId = chSessionId,
+        cipherSuite = negotiatedParameters.cipherSuite.id,
         extensions = serverExtensions,
-        sharedSecret = calcSharedSecret(serverPrivate, clientPublicKey),
     )
+}
+
+private fun random32Bytes(allocator: TlsByteBufAllocator): TlsByteBuf {
+    return allocator.allocate(32).bufferApply {
+        order(ByteOrder.BIG_ENDIAN)
+        val secureRandom = globalSecureRandom
+        fun writeRandomBytes() {
+            var remaining = remaining()
+            while (remaining >= 8) {
+                putLong(secureRandom.nextLong())
+                remaining -= 8
+            }
+            if (remaining >= 4) {
+                putInt(secureRandom.nextInt())
+                remaining -= 4
+            }
+            if (remaining >= 2) {
+                putShort(secureRandom.nextInt().toShort())
+                remaining -= 2
+            }
+            if (remaining == 1) {
+                put(secureRandom.nextInt().toByte())
+            }
+        }
+        writeRandomBytes()
+        rewind()
+    }
 }

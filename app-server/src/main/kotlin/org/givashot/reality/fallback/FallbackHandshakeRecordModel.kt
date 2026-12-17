@@ -15,8 +15,8 @@ import java.util.concurrent.TimeoutException
 import javax.net.ssl.SNIHostName
 
 data class HandshakeRecordProfile(
-    /** 按顺序排列：EncryptedExtensions, Certificate, CertificateVerify, Finished(, NewSessionTicket...) 每条 record 的密文长度 */
-    val recordLengths: List<Int>,
+    /** 按顺序排列：EncryptedExtensions, Certificate, CertificateVerify, Finished(, NewSessionTicket...) 每条 record 的密文payload长度 */
+    val recordPayloadLengths: List<Int>,
     /** Fallback 服务端 ServerHello 中扩展的顺序 */
     val serverHelloExtensionOrder: List<Int>,
 )
@@ -90,7 +90,7 @@ class FallbackHandshakeRecordModel(
         if (extensionOrder == null) {
             resultFuture.completeExceptionally(IllegalStateException("Fallback ServerHello extensions were not captured"))
         } else {
-            resultFuture.complete(HandshakeRecordProfile(recorder.applicationDataRecordLengths, extensionOrder))
+            resultFuture.complete(HandshakeRecordProfile(recorder.applicationDataRecordPayloadLengths, extensionOrder))
         }
     }
 

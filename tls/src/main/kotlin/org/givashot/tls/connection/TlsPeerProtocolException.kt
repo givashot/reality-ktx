@@ -40,8 +40,6 @@ class UnexpectedContentTypeException(expected: Int, actual: Int, phase: String) 
 class UnexpectedHandshakeTypeException(expected: Int, actual: Int) :
     UnexpectMessageException("Unexpected handshake type $actual (expected $expected)")
 
-class UnexpectedExtraHandshakeDataException(context: String): UnexpectMessageException("Unexpected extra handshake data: $context")
-
 class NegotiationFailedException(val reason: String) : TlsPeerProtocolException() {
     override val description: String
         get() = reason

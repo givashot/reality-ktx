@@ -1,18 +1,26 @@
 package org.givashot.tls.connection
 
 import org.givashot.tls.ServerProfile
+import org.givashot.tls.buffer.TlsByteBuf
 import org.givashot.tls.constant.*
+import org.givashot.tls.ext.skip
 import org.givashot.tls.handshake.Tls13ServerHandshake
 import org.givashot.tls.record.TlsRecordEvent
 import org.givashot.tls.record.TlsRecordLayer
 import org.givashot.tls.state.*
+import java.nio.ByteBuffer
 import java.security.GeneralSecurityException
 
 /**
  * Coordinates the state machine, record layer and handshake. Owns no TLS state of its own:
  * lifecycle and KeyUpdate decisions live in TlsStateMachine, protection in TlsRecordLayer, secrets in Tls13ServerHandshake.
+ *
+ * The public surface only depends on [java.nio.ByteBuffer] and the [org.givashot.tls.buffer.TlsByteBufAllocator] SPI,
+ * never on a specific network framework's buffer type (for example Netty's `ByteBuf`); a caller that wants pooled or
+ * direct memory plugs an allocator into [create].
  */
 class TlsConnection internal constructor(
+    private val profile: ServerProfile,
     private val stateMachine: TlsStateMachine,
     private val recordLayer: TlsRecordLayer,
     private val handshake: Tls13ServerHandshake,
@@ -20,8 +28,10 @@ class TlsConnection internal constructor(
 
     val state: TlsState get() = stateMachine.currentState()
 
-    /** Buffers inbound bytes without decrypting them; read the results with [nextEvent]. */
-    fun feed(bytes: ByteArray) {
+    /**
+     * Buffers inbound bytes without decrypting them; read the results with [nextEvent]. Does not consume [bytes]'s position.
+     */
+    fun feed(bytes: ByteBuffer) {
         stateMachine.throwIfClosed("receive data from client")
         recordLayer.feed(bytes)
     }
@@ -32,6 +42,7 @@ class TlsConnection internal constructor(
      * Records that produce no event, such as ChangeCipherSpec, are skipped.
      *
      * After a [TlsClientEvent.ClientError] or [TlsClientEvent.ClientAlert] the caller must stop reading.
+     * Any [TlsByteBuf] carried by the returned event (application data, or a reply alert) must be closed by the caller.
      *
      * @return the next client event, or null when no complete record is buffered
      */
@@ -56,9 +67,9 @@ class TlsConnection internal constructor(
 
     /**
      * Takes the inbound bytes that were fed but not yet decrypted, in their original order, so a caller that leaves
-     * TLS can pass them on as they are. Only valid once the connection is established.
+     * TLS can pass them on as they are. Only valid once the connection is established. The caller must close the result.
      */
-    fun drainUndecryptedInbound(): ByteArray {
+    fun drainUndecryptedInbound(): TlsByteBuf {
         check(state == TlsState.Established) { "Cannot leave TLS in state $state" }
         return recordLayer.drainUndecryptedInbound()
     }
@@ -68,28 +79,42 @@ class TlsConnection internal constructor(
             // CCS or empty application data, just ignore
             TlsDecision.Ignore -> null
 
-            is TlsDecision.Reject -> TlsClientEvent.ClientError(
-                tlsDecision.exception,
-                encodeAlert(TLS_ALERT_LEVEL_FATAL, tlsDecision.exception.replyAlert.code)
-            )
+            is TlsDecision.Reject -> {
+                (tlsRecordEvent as? TlsRecordEvent.Content)?.close()
+                TlsClientEvent.ClientError(
+                    tlsDecision.exception,
+                    encodeAlert(TLS_ALERT_LEVEL_FATAL, tlsDecision.exception.replyAlert.code)
+                )
+            }
 
-            is TlsDecision.HandshakeFragment ->
-                handleHandshakeFragment((tlsRecordEvent as TlsRecordEvent.Content).payload)
+            is TlsDecision.HandshakeFragment -> {
+                (tlsRecordEvent as TlsRecordEvent.Content).use {
+                    handleHandshakeFragment(it.payload.buffer)
+                }
+            }
 
-            is TlsDecision.ApplicationData ->
+            is TlsDecision.ApplicationData -> {
                 TlsClientEvent.ClientApplicationData((tlsRecordEvent as TlsRecordEvent.Content).payload)
+            }
 
             is TlsDecision.ClientAlert -> {
-                val payload = (tlsRecordEvent as TlsRecordEvent.Content).payload
-                if (payload.size != 2) throw DecodeErrorException("Malformed alert of length ${payload.size}")
-                when (val alertCode = payload[1].toInt() and 0xFF) {
-                    TlsAlert.CLOSE_NOTIFY.code -> TlsClientEvent.ClientAlert(
-                        alertCode,
-                        encodeAlert(TLS_ALERT_LEVEL_WARNING, TlsAlert.CLOSE_NOTIFY.code)
-                    )
+                (tlsRecordEvent as TlsRecordEvent.Content).use { content ->
+                    val payload = content.payload.buffer
+                    val size = payload.remaining()
+                    if (size != 2) {
+                        throw DecodeErrorException("Malformed alert of length $size")
+                    }
+                    payload.skip(1)
+                    when (val alertCode = payload.get().toInt() and 0xFF) {
+                        TlsAlert.CLOSE_NOTIFY.code -> TlsClientEvent.ClientAlert(
+                            alertCode,
+                            encodeAlert(TLS_ALERT_LEVEL_WARNING, TlsAlert.CLOSE_NOTIFY.code)
+                        )
 
-                    else -> TlsClientEvent.ClientAlert(alertCode)
+                        else -> TlsClientEvent.ClientAlert(alertCode)
+                    }
                 }
+
             }
         }
     }
@@ -98,9 +123,9 @@ class TlsConnection internal constructor(
      * execute tls command
      *
      * @param command you wanna execute
-     * @return the tls record bytearrays you should reply to peer
+     * @return the tls records you should reply to peer; the caller must close each one once written
      */
-    fun execute(command: TlsCommand): List<ByteArray> {
+    fun execute(command: TlsCommand): List<TlsByteBuf> {
         stateMachine.throwIfClosed("execute command ${command::class.simpleName}")
         return when (command) {
             is TlsCommand.SendServerFlight -> sendServerFlight(command)
@@ -114,11 +139,11 @@ class TlsConnection internal constructor(
 
     fun close(error: Throwable? = null) {
         stateMachine.close(error)
-        recordLayer.reset()
-        handshake.reset()
+        recordLayer.release()
+        handshake.release()
     }
 
-    private fun sendServerFlight(command: TlsCommand.SendServerFlight): List<ByteArray> {
+    private fun sendServerFlight(command: TlsCommand.SendServerFlight): List<TlsByteBuf> {
         if (state != TlsState.ProcessingClientHello) {
             throw TlsUsageInvalidStateException(
                 "SendServerFlight",
@@ -132,35 +157,43 @@ class TlsConnection internal constructor(
                 encodeAlert(TLS_ALERT_LEVEL_FATAL, TlsAlert.INTERNAL_ERROR.code)
             )
         }
-        val recordLengths = command.recordLengths
-
         val flight = handshake.buildServerFlight(
             command.encryptedExtensions,
             command.certificate,
             command.serverHelloExtensionOrder,
         )
-        val serverHelloRecord = recordLayer.encode(TLS_CONTENT_TYPE_HANDSHAKE, flight.serverHello)
-        val replyTlsRecords = arrayListOf(serverHelloRecord)
-        if (handshake.hasLegacySessionId) {
-            replyTlsRecords.add(recordLayer.encode(TLS_CONTENT_TYPE_CCS, byteArrayOf(1)))
-        }
-        val handshakeTrafficSecrets = handshake.handshakeTrafficSecrets
-        recordLayer.installWriteProtection(handshakeTrafficSecrets.serverTrafficKeys())
-        recordLayer.installReadProtection(handshakeTrafficSecrets.clientTrafficKeys())
-        replyTlsRecords.apply {
-            addAll(
+        val replyTlsRecords = ArrayList<TlsByteBuf>()
+        try {
+            replyTlsRecords += recordLayer.encode(TLS_CONTENT_TYPE_HANDSHAKE, flight.serverHello.buffer)
+            if (handshake.hasLegacySessionId) {
+                val ccsRecord = profile.allocator.allocate(1).bufferUse {
+                    put(1)
+                    rewind()
+                    recordLayer.encode(TLS_CONTENT_TYPE_CCS, this)
+                }
+                replyTlsRecords += ccsRecord
+            }
+            val handshakeTrafficSecrets = handshake.handshakeTrafficSecrets
+            recordLayer.installWriteProtection(handshakeTrafficSecrets.serverTrafficKeys())
+            recordLayer.installReadProtection(handshakeTrafficSecrets.clientTrafficKeys())
+            replyTlsRecords.addAll(
                 recordLayer.encode(
                     TLS_CONTENT_TYPE_HANDSHAKE,
-                    flight.encodedHandshakes,
-                    recordLengths
+                    flight.allEncodedHandshake.buffer,
+                    command.payloadLengths,
                 )
             )
+            stateMachine.transitionTo(TlsState.AwaitClientFinished)
+            return replyTlsRecords
+        } catch (e: Exception) {
+            replyTlsRecords.forEach { it.close() }
+            throw e
+        } finally {
+            flight.close()
         }
-        stateMachine.transitionTo(TlsState.AwaitClientFinished)
-        return replyTlsRecords
     }
 
-    private fun sendApplicationData(command: TlsCommand.SendApplicationData): List<ByteArray> {
+    private fun sendApplicationData(command: TlsCommand.SendApplicationData): List<TlsByteBuf> {
         if (state != TlsState.Established) {
             throw TlsUsageInvalidStateException(
                 "SendApplicationData",
@@ -168,14 +201,14 @@ class TlsConnection internal constructor(
                 encodeAlert(TLS_ALERT_LEVEL_FATAL, TlsAlert.INTERNAL_ERROR.code)
             )
         }
-        return if (command.recordLengths != null) {
-            recordLayer.encode(TLS_CONTENT_TYPE_APPLICATION_DATA, command.data, command.recordLengths)
+        return if (command.payloadLengths != null) {
+            recordLayer.encode(TLS_CONTENT_TYPE_APPLICATION_DATA, command.data, command.payloadLengths)
         } else {
             recordLayer.encodeFragmented(TLS_CONTENT_TYPE_APPLICATION_DATA, command.data)
         }
     }
 
-    private fun sendKeyUpdate(command: TlsCommand.SendKeyUpdate): List<ByteArray> {
+    private fun sendKeyUpdate(command: TlsCommand.SendKeyUpdate): List<TlsByteBuf> {
         if (!stateMachine.canSendKeyUpdate(command.requestPeer)) {
             throw TlsUsageInvalidStateException(
                 "SendKeyUpdate",
@@ -184,58 +217,64 @@ class TlsConnection internal constructor(
             )
         }
         // The KeyUpdate itself is protected by the old write keys; only afterwards do the new ones take over.
-        val keyUpdateTlsRecord = listOf(
-            recordLayer.encode(
-                TLS_CONTENT_TYPE_HANDSHAKE,
-                handshake.encodeKeyUpdate(command.requestPeer)
-            )
-        )
+        val keyUpdateTlsRecord = handshake.encodeKeyUpdate(command.requestPeer).bufferUse {
+            listOf(recordLayer.encode(TLS_CONTENT_TYPE_HANDSHAKE, this))
+        }
         recordLayer.updateWriteKeys(handshake.nextTrafficKeys(recordLayer.writeKeys))
         stateMachine.onKeyUpdateSent(command.requestPeer)
         return keyUpdateTlsRecord
     }
 
     private fun handleHandshakeFragment(
-        payload: ByteArray,
+        payload: ByteBuffer,
     ): TlsClientEvent? {
+        handshake.receiveFragment(payload)
+        val handshakeMessage = handshake.nextHandshakeMessage() ?: return null
         return when (state) {
             TlsState.AwaitClientHello -> {
-                val message = handshake.receiveClientHelloFragment(payload) ?: return null
-                stateMachine.requireHandshakeType(message.type)
-                val hello = handshake.onClientHello(message)
-                stateMachine.transitionTo(TlsState.ProcessingClientHello)
-                handshake.processClientHello()
-                TlsClientEvent.ClientHello(hello)
+                try {
+                    stateMachine.requireHandshakeType(handshakeMessage.type)
+                    val clientHello = handshake.parseClientHello(handshakeMessage)
+                    stateMachine.transitionTo(TlsState.ProcessingClientHello)
+                    handshake.processClientHello(clientHello)
+                    TlsClientEvent.ClientHello(clientHello)
+                } catch (e: Exception) {
+                    // happen before client hello parsed
+                    // release the handshake message directly
+                    handshakeMessage.close()
+                    throw e
+                }
             }
 
             TlsState.AwaitClientFinished -> {
-                val message = handshake.receiveFragment(payload) ?: return null
-                stateMachine.requireHandshakeType(message.type)
-                handshake.onClientFinished(message)
-                val applicationTrafficSecrets = handshake.applicationTrafficSecrets
-                recordLayer.installReadProtection(applicationTrafficSecrets.clientTrafficKeys())
-                recordLayer.installWriteProtection(applicationTrafficSecrets.serverTrafficKeys())
-                stateMachine.transitionTo(TlsState.Established)
-                TlsClientEvent.ClientFinished
+                handshakeMessage.use { handshakeMessage ->
+                    stateMachine.requireHandshakeType(handshakeMessage.type)
+                    handshake.onClientFinished(handshakeMessage)
+                    val applicationTrafficSecrets = handshake.applicationTrafficSecrets
+                    recordLayer.installReadProtection(applicationTrafficSecrets.clientTrafficKeys())
+                    recordLayer.installWriteProtection(applicationTrafficSecrets.serverTrafficKeys())
+                    stateMachine.transitionTo(TlsState.Established)
+                    TlsClientEvent.ClientFinished
+                }
             }
 
             TlsState.Established -> {
-                val message = handshake.receiveFragment(payload) ?: return null
-                stateMachine.requireHandshakeType(message.type)
-                val keyUpdate = handshake.onKeyUpdate(message)
-                val action = stateMachine.onKeyUpdateReceived(keyUpdate.updateRequested)
-                recordLayer.updateReadKeys(handshake.nextTrafficKeys(recordLayer.readKeys))
-                when (action) {
-                    KeyUpdateAction.Reply -> {
-                        val reply = recordLayer.encode(
-                            TLS_CONTENT_TYPE_HANDSHAKE,
-                            handshake.encodeKeyUpdate(false)
-                        )
-                        recordLayer.updateWriteKeys(handshake.nextTrafficKeys(recordLayer.writeKeys))
-                        TlsClientEvent.ClientKeyUpdate(reply)
-                    }
+                handshakeMessage.use { handshakeMessage ->
+                    stateMachine.requireHandshakeType(handshakeMessage.type)
+                    val keyUpdate = handshake.parseKeyUpdate(handshakeMessage)
+                    val action = stateMachine.onKeyUpdateReceived(keyUpdate.updateRequested)
+                    recordLayer.updateReadKeys(handshake.nextTrafficKeys(recordLayer.readKeys))
+                    when (action) {
+                        KeyUpdateAction.Reply -> {
+                            val reply = handshake.encodeKeyUpdate(false).bufferUse {
+                                recordLayer.encode(TLS_CONTENT_TYPE_HANDSHAKE, this)
+                            }
+                            recordLayer.updateWriteKeys(handshake.nextTrafficKeys(recordLayer.writeKeys))
+                            TlsClientEvent.ClientKeyUpdate(reply)
+                        }
 
-                    KeyUpdateAction.None -> TlsClientEvent.ClientKeyUpdate()
+                        KeyUpdateAction.None -> TlsClientEvent.ClientKeyUpdate()
+                    }
                 }
             }
 
@@ -243,11 +282,14 @@ class TlsConnection internal constructor(
         }
     }
 
-    private fun encodeAlert(level: Int, description: Int): ByteArray =
-        recordLayer.encode(
-            TLS_CONTENT_TYPE_ALERT,
-            byteArrayOf(level.toByte(), description.toByte()),
-        )
+    private fun encodeAlert(level: Int, description: Int): TlsByteBuf {
+        return profile.allocator.allocate(2).bufferUse {
+            put(level.toByte())
+            put(description.toByte())
+            rewind()
+            recordLayer.encode(TLS_CONTENT_TYPE_ALERT, this)
+        }
+    }
 
     private fun Exception.toPeerException(): TlsPeerProtocolException {
         return when (val ex = this@toPeerException) {
@@ -260,10 +302,12 @@ class TlsConnection internal constructor(
     }
 
     companion object {
-        fun create(profile: ServerProfile): TlsConnection = TlsConnection(
-            stateMachine = TlsStateMachine(),
-            recordLayer = TlsRecordLayer(TLS_MAX_RECORD_SIZE),
-            handshake = Tls13ServerHandshake(profile),
-        )
+        fun create(profile: ServerProfile): TlsConnection =
+            TlsConnection(
+                profile = profile,
+                stateMachine = TlsStateMachine(),
+                recordLayer = TlsRecordLayer(profile.allocator),
+                handshake = Tls13ServerHandshake(profile),
+            )
     }
 }

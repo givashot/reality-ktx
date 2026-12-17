@@ -21,10 +21,10 @@ class VisionPaddingPolicy(
     /**
      * The padding length for a frame
      */
-    fun paddingLength(contentLength: Int, longPadding: Boolean, random: RandomGenerator): Int {
-        return if (contentLength < nonPaddingThreshold) {
-            if (contentLength < longPaddingThreshold && longPadding) {
-                longPaddingBase + random.nextInt(longPaddingRandomBound) - contentLength
+    fun paddingLength(inputLength: Int, longPadding: Boolean, random: RandomGenerator): Int {
+        return if (inputLength < nonPaddingThreshold) {
+            if (inputLength < longPaddingThreshold && longPadding) {
+                longPaddingBase + random.nextInt(longPaddingRandomBound) - inputLength
             } else {
                 random.nextInt(shortPaddingRandomBound)
             }

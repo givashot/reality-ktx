@@ -1,10 +1,13 @@
 package org.givashot.tls.crypto
 
+import org.givashot.tls.ext.read2ByteArray
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import javax.crypto.spec.SecretKeySpec
 
-/** TLS 1.3 HKDF key schedule (RFC 8446 section 7.1). Stages must be derived in order. */
+/**
+ * TLS 1.3 HKDF key schedule (RFC 8446 section 7.1). Stages must be derived in order.
+ */
 internal class Tls13KeySchedule(private val cipherSuite: CipherSuite) {
     private var earlySecret: ByteArray? = null
     private var handshakeSecret: ByteArray? = null
@@ -26,18 +29,6 @@ internal class Tls13KeySchedule(private val cipherSuite: CipherSuite) {
         masterSecret = hkdfExtract(deriveSecret(handshake), ByteArray(cipherSuite.hashLength), cipherSuite)
     }
 
-    fun clientHandshakeTrafficSecret(transcriptHash: ByteArray): ByteArray =
-        trafficSecret(handshakeSecret, "c hs traffic", transcriptHash)
-
-    fun serverHandshakeTrafficSecret(transcriptHash: ByteArray): ByteArray =
-        trafficSecret(handshakeSecret, "s hs traffic", transcriptHash)
-
-    fun clientApplicationTrafficSecret(transcriptHash: ByteArray): ByteArray =
-        trafficSecret(masterSecret, "c ap traffic", transcriptHash)
-
-    fun serverApplicationTrafficSecret(transcriptHash: ByteArray): ByteArray =
-        trafficSecret(masterSecret, "s ap traffic", transcriptHash)
-
     /**
      * 基于HandshakeSecret + TranscriptHash 算出 HandshakeTrafficSecrets
      * 当前TranscriptHash = Hash(CH + SH)
@@ -49,8 +40,8 @@ internal class Tls13KeySchedule(private val cipherSuite: CipherSuite) {
      * 最终TLS RECORD的CONTENT TYPE为APPLICATION DATA，HANDSHAKE TYPE会保留在解密TLS RECORD的PAYLOAD中的最后一个非0字节
      */
     fun handshakeTrafficSecrets(transcriptHash: ByteArray): HandshakeTrafficSecrets {
-        val clientTraffic = clientHandshakeTrafficSecret(transcriptHash)
-        val serverTraffic = serverHandshakeTrafficSecret(transcriptHash)
+        val clientTraffic = trafficSecret(handshakeSecret, "c hs traffic", transcriptHash)
+        val serverTraffic = trafficSecret(handshakeSecret, "s hs traffic", transcriptHash)
         return HandshakeTrafficSecrets(
             serverHandshakeTrafficSecret = serverTraffic,
             clientHandshakeTrafficSecret = clientTraffic,
@@ -71,8 +62,8 @@ internal class Tls13KeySchedule(private val cipherSuite: CipherSuite) {
      */
     fun applicationTrafficSecrets(transcriptHash: ByteArray): ApplicationTrafficSecrets {
         require(transcriptHash.size == cipherSuite.hashLength)
-        val clientTraffic = clientApplicationTrafficSecret(transcriptHash)
-        val serverTraffic = serverApplicationTrafficSecret(transcriptHash)
+        val clientTraffic = trafficSecret(masterSecret, "c ap traffic", transcriptHash)
+        val serverTraffic = trafficSecret(masterSecret, "s ap traffic", transcriptHash)
         return ApplicationTrafficSecrets(
             clientAppTrafficSecret = clientTraffic,
             serverAppTrafficSecret = serverTraffic,
@@ -84,32 +75,26 @@ internal class Tls13KeySchedule(private val cipherSuite: CipherSuite) {
         )
     }
 
-    fun finishedVerifyData(trafficSecret: ByteArray, transcriptHash: ByteArray): ByteArray =
-        finishedVerifyData(trafficSecret, transcriptHash, cipherSuite)
-
-    private fun finishedVerifyData(
-        trafficSecret: ByteArray,
-        transcriptHash: ByteArray,
-        cipherSuite: CipherSuite,
-    ): ByteArray = hmac(
-        hkdfExpandLabel(trafficSecret, "finished", ByteArray(0), cipherSuite.hashLength, cipherSuite),
-        transcriptHash,
-        cipherSuite,
-    )
+    fun finishedVerifyData(trafficSecret: ByteArray, transcriptHash: ByteArray): ByteArray {
+        return hmac(
+            hkdfExpandLabel(trafficSecret, "finished", ByteArray(0), cipherSuite.hashLength, cipherSuite),
+            transcriptHash,
+            cipherSuite,
+        )
+    }
 
     /**
      * 客户端发送过来的FINISHED是通过ClientHandshakeTrafficSecret + transcriptHash(CH + 客户端接收到的（SH + EE + CA + CAV + FINISH）)计算得来
      * 我们模拟客户端算法，通过ClientHandshakeTrafficSecret + transcriptHash(CH + 服务端本地记录的（SH + EE + CA + CAV + FINISH）)计算出EXPECT CLIENT FINISHED
      * 再比较这两个数据，不一致则校验失败。纯计算：只返回结果，不抛协议异常，也不关心消息如何编码。
      */
-    fun verifyFinished(trafficSecret: ByteArray, transcriptHash: ByteArray, verifyData: ByteArray): Boolean =
-        MessageDigest.isEqual(finishedVerifyData(trafficSecret, transcriptHash), verifyData)
+    fun verifyFinished(trafficSecret: ByteArray, transcriptHash: ByteArray, verifyData: ByteBuffer): Boolean {
+        return MessageDigest.isEqual(finishedVerifyData(trafficSecret, transcriptHash), verifyData.read2ByteArray())
+    }
 
-    /** Derives the key and iv of a traffic secret. */
-    fun trafficKeys(trafficSecret: ByteArray): TrafficKeys =
-        TrafficKeys(expandKey(trafficSecret), expandIv(trafficSecret), cipherSuite, trafficSecret)
-
-    /** RFC 8446 section 7.2: next generation of [current], derived via "traffic upd". Pure; stateless. */
+    /**
+     * RFC 8446 section 7.2: next generation of [current], derived via "traffic upd". Pure; stateless.
+     */
     fun nextTrafficKeys(current: TrafficKeys): TrafficKeys {
         val nextSecret = hkdfExpandLabel(
             current.trafficSecret,
@@ -118,11 +103,16 @@ internal class Tls13KeySchedule(private val cipherSuite: CipherSuite) {
             cipherSuite.hashLength,
             cipherSuite,
         )
-        return trafficKeys(nextSecret)
+        return TrafficKeys(expandKey(nextSecret), expandIv(nextSecret), cipherSuite, nextSecret)
     }
 
-    private fun deriveSecret(secret: ByteArray): ByteArray =
-        hkdfExpandLabel(secret, "derived", emptyHash(cipherSuite), cipherSuite.hashLength, cipherSuite)
+    private fun deriveSecret(secret: ByteArray): ByteArray {
+        val emptyHash = tlsMd(cipherSuite.hash).run {
+            reset()
+            digest(ByteArray(0))
+        }
+        return hkdfExpandLabel(secret, "derived", emptyHash, cipherSuite.hashLength, cipherSuite)
+    }
 
     private fun trafficSecret(secret: ByteArray?, label: String, transcriptHash: ByteArray): ByteArray {
         val base = checkNotNull(secret) { "Secret for \"$label\" has not been derived" }
@@ -137,29 +127,6 @@ internal class Tls13KeySchedule(private val cipherSuite: CipherSuite) {
 
     private fun hkdfExtract(salt: ByteArray, input: ByteArray, cipherSuite: CipherSuite): ByteArray =
         hmac(salt, input, cipherSuite)
-
-    private fun hkdfExpand(
-        pseudoRandomKey: ByteArray,
-        info: ByteArray,
-        length: Int,
-        cipherSuite: CipherSuite,
-    ): ByteArray {
-        require(length in 0..255 * cipherSuite.hashLength)
-        if (length == 0) return ByteArray(0)
-
-        val output = ByteArray(length)
-        var previous = ByteArray(0)
-        var offset = 0
-        var counter = 1
-        while (offset < length) {
-            previous = hmac(pseudoRandomKey, previous + info + counter.toByte(), cipherSuite)
-            val copied = minOf(previous.size, length - offset)
-            previous.copyInto(output, offset, 0, copied)
-            offset += copied
-            counter++
-        }
-        return output
-    }
 
     private fun hkdfExpandLabel(
         secret: ByteArray,
@@ -180,11 +147,28 @@ internal class Tls13KeySchedule(private val cipherSuite: CipherSuite) {
         return hkdfExpand(secret, info, length, cipherSuite)
     }
 
-    private fun emptyHash(cipherSuite: CipherSuite): ByteArray =
-        tlsMd(cipherSuite.hash).run {
-            reset()
-            digest(ByteArray(0))
+    private fun hkdfExpand(
+        pseudoRandomKey: ByteArray,
+        info: ByteArray,
+        length: Int,
+        cipherSuite: CipherSuite,
+    ): ByteArray {
+        require(length in 0..255 * cipherSuite.hashLength)
+        if (length == 0) return ByteArray(0)
+
+        val output = ByteArray(length)
+        var previous = ByteArray(0)
+        var offset = 0
+        var counter = 1
+        while (offset < length) {
+            previous = hmac(pseudoRandomKey, previous + info + counter.toByte(), cipherSuite)
+             val copied = minOf(previous.size, length - offset)
+            previous.copyInto(output, offset, 0, copied)
+            offset += copied
+            counter++
         }
+        return output
+    }
 
     private fun hmac(key: ByteArray, input: ByteArray, cipherSuite: CipherSuite): ByteArray =
         tlsMac("Hmac${cipherSuite.hash.replace("-", "")}").run {

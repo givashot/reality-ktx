@@ -1,43 +1,47 @@
 package org.givashot.tls.handshake
 
+import org.givashot.tls.buffer.TlsByteBufAllocator
+import org.givashot.tls.buffer.TlsByteBufQueue
 import org.givashot.tls.constant.TLS_HANDSHAKE_HEADER_LENGTH
-import org.givashot.tls.record.ByteQueue
+import java.nio.ByteBuffer
 
-class HandshakeMessageDecoder(
-    private val maxMessageLength: Int = 1024 * 64,
-) {
-    private val buffered = ByteQueue()
+/**
+ * Handshake messages are small and only reassembled once per connection, so this stays on [ByteArray] (the
+ * default, heap-backed [TlsByteBufQueue]) rather than threading a pooled/direct allocator through the handshake path.
+ */
+class HandshakeMessageDecoder(allocator: TlsByteBufAllocator) {
 
-    val bufferedByteCount: Int
-        get() = buffered.size
+    private val buffered = TlsByteBufQueue(allocator)
 
-    init {
-        require(maxMessageLength >= TLS_HANDSHAKE_HEADER_LENGTH)
-    }
-
-    fun feed(fragment: ByteArray): List<HandshakeMessage> {
+    fun feed(fragment: ByteBuffer): List<HandshakeMessage> {
+        if (!fragment.hasRemaining()) return emptyList()
         buffered.append(fragment)
         val messages = ArrayList<HandshakeMessage>()
-        while (buffered.size >= TLS_HANDSHAKE_HEADER_LENGTH) {
-            val bodyLength = ((buffered[1].toInt() and 0xFF) shl 16) or
-                    ((buffered[2].toInt() and 0xFF) shl 8) or
-                    (buffered[3].toInt() and 0xFF)
-            val messageLength = TLS_HANDSHAKE_HEADER_LENGTH + bodyLength
-            require(messageLength <= maxMessageLength) { "TLS handshake message exceeds maximum size limit" }
-            if (buffered.size < messageLength) break
+        try {
+            while (buffered.size >= TLS_HANDSHAKE_HEADER_LENGTH) {
+                val type = buffered[0].toInt() and 0xFF
+                val bodyLength = ((buffered[1].toInt() and 0xFF) shl 16) or
+                        ((buffered[2].toInt() and 0xFF) shl 8) or
+                        (buffered[3].toInt() and 0xFF)
+                val messageLength = TLS_HANDSHAKE_HEADER_LENGTH + bodyLength
+                checkInboundMessage(bodyLength)
+                if (buffered.size < messageLength) break
 
-            val encoded = buffered.copyRange(0, messageLength)
-            messages += HandshakeMessage(
-                type = encoded[0].toInt() and 0xFF,
-                body = encoded.copyOfRange(TLS_HANDSHAKE_HEADER_LENGTH, encoded.size),
-                encodedBytes = encoded,
-            )
-            buffered.discard(messageLength)
+                val encoded = buffered.copyRange(0, messageLength)
+                messages += HandshakeMessage(
+                    type = type,
+                    encodedMessage = encoded,
+                )
+                buffered.discard(messageLength)
+            }
+        } catch (e: Exception) {
+            messages.forEach { it.close() }
+            throw e
         }
         return messages
     }
 
-    fun reset() {
-        buffered.clear()
+    fun release() {
+        buffered.release()
     }
 }

@@ -2,18 +2,21 @@ package org.givashot.reality.handler
 
 import io.netty.buffer.ByteBuf
 import io.netty.buffer.ByteBufUtil
-import io.netty.buffer.Unpooled
 import io.netty.channel.*
 import io.netty.handler.timeout.IdleStateHandler
 import io.netty.util.AttributeKey
 import org.givashot.reality.CONNECTION_NUM_KEY
 import org.givashot.reality.authentication.AuthResult
 import org.givashot.reality.authentication.Authenticator
+import org.givashot.reality.buffer.NettyTlsByteBufAllocator
+import org.givashot.reality.buffer.transferToByteBuf
+import org.givashot.reality.buffer.transferToCompositeBuffer
 import org.givashot.reality.crypto.applyAuthKeySignature
 import org.givashot.reality.fallback.FallbackHandlerFactory
 import org.givashot.reality.fallback.HandshakeRecordProfile
 import org.givashot.reality.handler.VlessDuplexHandler.Companion.TARGET_KEY
 import org.givashot.tls.ServerProfile
+import org.givashot.tls.buffer.TlsByteBuf
 import org.givashot.tls.connection.TlsClientEvent
 import org.givashot.tls.connection.TlsCommand
 import org.givashot.tls.connection.TlsConnection
@@ -33,9 +36,10 @@ class RealityTlsConnectionHandler(
         private val CLOSE_CAUSE_KEY = AttributeKey.valueOf<Throwable>("CLOSE_CAUSE_KEY")
     }
 
-    private val tlsConnection = TlsConnection.create(
-        ServerProfile(),
-    )
+    // Created once the channel's allocator is known (handlerAdded), so the TLS module's record reassembly and
+    // AEAD buffers are backed by this connection's pooled/direct memory instead of JVM heap arrays.
+    private lateinit var tlsConnection: TlsConnection
+    private lateinit var allocator: NettyTlsByteBufAllocator
 
     private var context: ChannelHandlerContext? = null
     private var initByteBuf: ByteBuf? = null
@@ -50,24 +54,28 @@ class RealityTlsConnectionHandler(
     private var connLogger: Logger? = null
     private var connTargetLogger: Logger? = null
 
-    private val logger: Logger get()  {
-        return if (connTargetLogger != null) {
-            connTargetLogger!!
-        } else {
-            if (context!!.channel().hasAttr(TARGET_KEY)) {
-                connLogger = null
-                connTargetLogger = LoggerFactory.getLogger("TlsHandler" +
-                        "#${context!!.channel().attr(CONNECTION_NUM_KEY).get()}" +
-                        "#${context!!.channel().attr(TARGET_KEY).get()}")
+    private val logger: Logger
+        get() {
+            return if (connTargetLogger != null) {
                 connTargetLogger!!
             } else {
-                if (connLogger == null) {
-                    connLogger = LoggerFactory.getLogger("TlsHandler#${context!!.channel().attr(CONNECTION_NUM_KEY).get()}")
+                if (context!!.channel().hasAttr(TARGET_KEY)) {
+                    connLogger = null
+                    connTargetLogger = LoggerFactory.getLogger(
+                        "TlsHandler" +
+                                "#${context!!.channel().attr(CONNECTION_NUM_KEY).get()}" +
+                                "#${context!!.channel().attr(TARGET_KEY).get()}"
+                    )
+                    connTargetLogger!!
+                } else {
+                    if (connLogger == null) {
+                        connLogger =
+                            LoggerFactory.getLogger("TlsHandler#${context!!.channel().attr(CONNECTION_NUM_KEY).get()}")
+                    }
+                    connLogger!!
                 }
-                connLogger!!
             }
         }
-    }
 
     override fun stopDecrypting() {
         logger.info("Stop decrypting called")
@@ -84,6 +92,8 @@ class RealityTlsConnectionHandler(
 
     override fun handlerAdded(ctx: ChannelHandlerContext) {
         context = ctx
+        allocator = NettyTlsByteBufAllocator(ctx.alloc())
+        tlsConnection = TlsConnection.create(ServerProfile(allocator = allocator))
     }
 
     override fun channelRead(ctx: ChannelHandlerContext, input: Any) {
@@ -108,10 +118,7 @@ class RealityTlsConnectionHandler(
                 initByteBuf = null
             }
 
-            val bytes = ByteArray(input.readableBytes())
-            input.readBytes(bytes)
-
-            tlsConnection.feed(bytes)
+            tlsConnection.feed(input.nioBuffer())
             readingTls = true
             try {
                 while (!inboundPassthrough && !switchedToFallback) {
@@ -128,16 +135,16 @@ class RealityTlsConnectionHandler(
         }
     }
 
-    override fun write(ctx: ChannelHandlerContext, output: Any, promise: ChannelPromise) {
-        if (!outboundPassthrough && output is ByteBuf && tlsConnection.state == TlsState.Established) {
+    override fun write(ctx: ChannelHandlerContext, msg: Any, promise: ChannelPromise) {
+        if (!outboundPassthrough && msg is ByteBuf && tlsConnection.state == TlsState.Established) {
             try {
                 val dumpMsg = {
                     val maxDumpSize = if (logger.isDebugEnabled) Int.MAX_VALUE else 100
-                    "write outbound application bytes, size = ${output.readableBytes()}, dump_content = ${
+                    "write outbound application bytes, size = ${msg.readableBytes()}, dump_content = ${
                         ByteBufUtil.hexDump(
-                            output,
-                            output.readerIndex(),
-                            output.readableBytes().coerceAtMost(maxDumpSize)
+                            msg,
+                            msg.readerIndex(),
+                            msg.readableBytes().coerceAtMost(maxDumpSize)
                         )
                     }"
                 }
@@ -146,17 +153,16 @@ class RealityTlsConnectionHandler(
                 } else {
                     logger.atInfo().log(dumpMsg)
                 }
-                val bytes = ByteArray(output.readableBytes())
-                output.getBytes(output.readerIndex(), bytes)
-                val records = tlsConnection.execute(TlsCommand.SendApplicationData(bytes))
-                val msg = Unpooled.wrappedBuffer(*records.toTypedArray())
-                super.write(ctx, msg, promise)
+                val records = tlsConnection.execute(
+                    TlsCommand.SendApplicationData(msg.nioBuffer())
+                )
+                super.write(ctx, records.transferToCompositeBuffer(ctx.alloc()), promise)
             } finally {
-                output.release()
+                msg.release()
             }
             return
         }
-        super.write(ctx, output, promise)
+        super.write(ctx, msg, promise)
     }
 
     override fun exceptionCaught(ctx: ChannelHandlerContext, cause: Throwable) {
@@ -165,7 +171,7 @@ class RealityTlsConnectionHandler(
             if (cause is TlsUsageException) {
                 closeAfterWrite(
                     ctx,
-                    writeOutbound(ctx, cause.replyAlertRecord),
+                    writeOutbound(ctx, listOf(cause.replyAlertRecord)),
                     cause.message,
                     cause
                 )
@@ -183,7 +189,7 @@ class RealityTlsConnectionHandler(
         if (!outboundPassthrough) {
             // we hold the outer tls connection, we should send close notify
             val records = tlsConnection.execute(TlsCommand.Close)
-            writeOutbound(ctx, *records.toTypedArray())
+            writeOutbound(ctx, records)
                 .addListener {
                     super.close(ctx, promise)
                 }
@@ -200,8 +206,13 @@ class RealityTlsConnectionHandler(
         super.channelInactive(ctx)
     }
 
-    private fun writeOutbound(ctx: ChannelHandlerContext, vararg records: ByteArray): ChannelFuture =
-        if (outboundPassthrough) ctx.newSucceededFuture() else ctx.writeAndFlush(Unpooled.wrappedBuffer(*records))
+    private fun writeOutbound(ctx: ChannelHandlerContext, records: List<TlsByteBuf>): ChannelFuture {
+        if (outboundPassthrough) {
+            records.forEach { it.close() }
+            return ctx.newSucceededFuture()
+        }
+        return ctx.writeAndFlush(records.transferToCompositeBuffer(ctx.alloc()))
+    }
 
     private fun close(ctx: ChannelHandlerContext, reason: String? = null, cause: Throwable? = null) {
         logger.info("manual close called with reason = $reason in TLS state ${tlsConnection.state}", cause)
@@ -226,7 +237,7 @@ class RealityTlsConnectionHandler(
                 if (event.reply != null) {
                     closeAfterWrite(
                         ctx,
-                        writeOutbound(ctx, event.reply!!),
+                        writeOutbound(ctx, listOf(event.reply!!)),
                         "received a close notify"
                     )
                 } else {
@@ -236,11 +247,13 @@ class RealityTlsConnectionHandler(
 
             is TlsClientEvent.ClientHello -> {
                 check(!authenticated) { "Received a second ClientHello" }
-                when (val auth = authenticator.doAuth(event.hello)) {
-                    is AuthResult.Failure -> switchToFallback(ctx, auth.reason.toString())
-                    is AuthResult.Success -> {
-                        authenticated = true
-                        sendServerFlight(ctx, auth.authKey)
+                event.use {
+                    when (val auth = authenticator.doAuth(event.data, allocator)) {
+                        is AuthResult.Failure -> switchToFallback(ctx, auth.reason.toString())
+                        is AuthResult.Success -> {
+                            authenticated = true
+                            sendServerFlight(ctx, auth.authKey)
+                        }
                     }
                 }
             }
@@ -248,10 +261,15 @@ class RealityTlsConnectionHandler(
             TlsClientEvent.ClientFinished -> Unit
 
             is TlsClientEvent.ClientApplicationData -> {
+                val dataBuf = event.decryptedPayload.transferToByteBuf()
                 val dumpMsg = {
                     val maxDumpSize = if (logger.isDebugEnabled) Int.MAX_VALUE else 100
-                    "received inbound application bytes, size = ${event.data.size}, dump_content = ${
-                        ByteBufUtil.hexDump(event.data, 0, event.data.size.coerceAtMost(maxDumpSize))
+                    "received inbound application bytes, size = ${dataBuf.readableBytes()}, dump_content = ${
+                        ByteBufUtil.hexDump(
+                            dataBuf,
+                            dataBuf.readerIndex(),
+                            dataBuf.readableBytes().coerceAtMost(maxDumpSize)
+                        )
                     }"
                 }
                 if (logger.isDebugEnabled) {
@@ -259,17 +277,18 @@ class RealityTlsConnectionHandler(
                 } else {
                     logger.atInfo().log(dumpMsg)
                 }
-                ctx.fireChannelRead(Unpooled.wrappedBuffer(event.data))
+                ctx.fireChannelRead(dataBuf)
             }
 
             is TlsClientEvent.ClientKeyUpdate -> {
                 event.reply?.let {
-                    writeOutbound(ctx, it)
+                    writeOutbound(ctx, listOf(it))
                 }
             }
 
             is TlsClientEvent.ClientError -> {
                 if (!authenticated) {
+                    event.reply.close()
                     switchToFallback(
                         ctx,
                         event.peerProtocolException.message.toString(),
@@ -278,7 +297,7 @@ class RealityTlsConnectionHandler(
                 } else {
                     closeAfterWrite(
                         ctx,
-                        writeOutbound(ctx, event.reply),
+                        writeOutbound(ctx, listOf(event.reply)),
                         event.peerProtocolException.message,
                         event.peerProtocolException
                     )
@@ -289,16 +308,15 @@ class RealityTlsConnectionHandler(
 
     private fun sendServerFlight(ctx: ChannelHandlerContext, authKey: ByteArray) {
         logger.info("sendServerFlight called")
-        val certificate = applyAuthKeySignature(authKey)
-        val reply = tlsConnection.execute(
-            TlsCommand.SendServerFlight(
-                EncryptedExtensionsData(),
-                certificate,
-                handshakeRecordProfile.recordLengths,
-                handshakeRecordProfile.serverHelloExtensionOrder,
-            )
-        )
-        writeOutbound(ctx, *reply.toTypedArray())
+        val reply = TlsCommand.SendServerFlight(
+            EncryptedExtensionsData(),
+            applyAuthKeySignature(authKey, allocator),
+            handshakeRecordProfile.recordPayloadLengths,
+            handshakeRecordProfile.serverHelloExtensionOrder,
+        ).use { command ->
+            tlsConnection.execute(command)
+        }
+        writeOutbound(ctx, reply)
     }
 
     private fun switchToFallback(ctx: ChannelHandlerContext, reason: String, cause: Throwable? = null) {
@@ -326,14 +344,15 @@ class RealityTlsConnectionHandler(
     }
 
     private fun forwardUndecryptedInbound(ctx: ChannelHandlerContext) {
-        val rest = tlsConnection.drainUndecryptedInbound()
-        if (rest.isNotEmpty()) {
-            ctx.fireChannelRead(Unpooled.wrappedBuffer(rest))
-        }
+        val restByteBuf = tlsConnection.drainUndecryptedInbound().transferToByteBuf()
         val dumpMsg = {
             val maxDumpSize = if (logger.isDebugEnabled) Int.MAX_VALUE else 100
-            "forwardUndecryptedInbound called, rest.size = ${rest.size}, dump_content = ${
-                ByteBufUtil.hexDump(rest, 0, rest.size.coerceAtMost(maxDumpSize))
+            "forwardUndecryptedInbound called, rest.size = ${restByteBuf.readableBytes()}, dump_content = ${
+                ByteBufUtil.hexDump(
+                    restByteBuf,
+                    restByteBuf.readerIndex(),
+                    restByteBuf.readableBytes().coerceAtMost(maxDumpSize)
+                )
             }"
         }
         if (logger.isDebugEnabled) {
@@ -341,6 +360,7 @@ class RealityTlsConnectionHandler(
         } else {
             logger.atInfo().log(dumpMsg)
         }
+        ctx.fireChannelRead(restByteBuf)
     }
 
 }

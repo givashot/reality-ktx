@@ -1,14 +1,14 @@
 package org.givashot.reality.handler
 
 import io.netty.buffer.ByteBuf
-import io.netty.buffer.ByteBufUtil
-import io.netty.buffer.Unpooled
 import io.netty.channel.*
 import io.netty.channel.socket.SocketChannel
 import io.netty.handler.timeout.IdleStateEvent
 import io.netty.util.AttributeKey
 import io.netty.util.ReferenceCountUtil
 import org.givashot.reality.CONNECTION_NUM_KEY
+import org.givashot.reality.buffer.NettyTlsByteBufAllocator
+import org.givashot.reality.buffer.transferToByteBuf
 import org.givashot.reality.relay.TcpRelaySession
 import org.givashot.reality.relay.UpstreamChannelConnector
 import org.givashot.reality.relay.UpstreamChannelHandler
@@ -38,26 +38,27 @@ class VlessDuplexHandler(
     companion object {
         private const val DEFAULT_CONNECT_TIMEOUT_MILLIS = 5000
         private const val DEFAULT_MAX_PENDING_BYTES = 1L shl 20
-        private const val MAX_HEADER_BYTES = 1024
 
-        val TARGET_KEY : AttributeKey<String> = AttributeKey.valueOf("TARGET_KEY")
+        val TARGET_KEY: AttributeKey<String> = AttributeKey.valueOf("TARGET_KEY")
     }
 
     private enum class Phase { WaitingHeader, Relaying, Closed }
 
     private lateinit var logger: Logger
     private var phase = Phase.WaitingHeader
-    private var headerBuffer: ByteBuf? = null
-    private var vlessRequestHeader: VlessRequestHeader? = null
+    private var headerBuf: ByteBuf? = null
+    private var vlessVersion: Byte? = null
     private var relaySession: TcpRelaySession? = null
     private var connectFuture: ChannelFuture? = null
     private var sendVlessResponseHeader = false
     private var frameCodec: VisionFrameCodec? = null
     private var directWriteSwitched = false
     private var directReadSwitched = false
+    private lateinit var allocator: NettyTlsByteBufAllocator
 
     override fun handlerAdded(ctx: ChannelHandlerContext) {
         logger = LoggerFactory.getLogger("VlessHandler#${ctx.channel().attr(CONNECTION_NUM_KEY).get()}")
+        allocator = NettyTlsByteBufAllocator(ctx.alloc())
     }
 
     override fun channelRead(ctx: ChannelHandlerContext, msg: Any) {
@@ -79,36 +80,6 @@ class VlessDuplexHandler(
         }
     }
 
-    /** Pads the data of the target for a Vision client; everything else is written as it is. */
-    override fun write(ctx: ChannelHandlerContext, msg: Any, promise: ChannelPromise) {
-        val frameCodec = this@VlessDuplexHandler.frameCodec
-        if (msg !is ByteBuf
-            || phase != Phase.Relaying
-            || frameCodec == null
-            || !frameCodec.serverEncoder.encoding
-        ) {
-            super.write(ctx, msg, promise)
-            return
-        }
-        val bytes = ByteBufUtil.getBytes(msg)
-        msg.release()
-
-        var visionFrame = frameCodec.serverEncode(bytes)
-        if (!sendVlessResponseHeader && vlessRequestHeader != null) {
-            sendVlessResponseHeader = true
-            visionFrame = VlessResponseHeader.encode(vlessRequestHeader!!.version) + visionFrame
-        }
-        super.write(ctx, Unpooled.wrappedBuffer(visionFrame), promise)
-        // The frames above were encrypted synchronously, so what follows may leave the outer TLS layer.
-        if (!directWriteSwitched
-            && !frameCodec.serverEncoder.encoding
-            && frameCodec.serverEncoder.supportDirectRelay == true
-        ) {
-            directWriteSwitched = true
-            tlsOuterBypass.stopEncrypting()
-        }
-    }
-
     override fun channelWritabilityChanged(ctx: ChannelHandlerContext) {
         relaySession?.downstreamWritabilityChanged()
         super.channelWritabilityChanged(ctx)
@@ -124,15 +95,6 @@ class VlessDuplexHandler(
         }
     }
 
-    override fun channelInactive(ctx: ChannelHandlerContext) {
-        logger.info("channelInactive called")
-        phase = Phase.Closed
-        releaseHeaderBuffer()
-        connectFuture?.takeIf { it.isCancellable }?.cancel(false)
-        relaySession?.downstreamClosed()
-        super.channelInactive(ctx)
-    }
-
     override fun exceptionCaught(ctx: ChannelHandlerContext, cause: Throwable) {
         logger.error("Exception caught called with cause.msg: ${cause.message}", cause)
         val relay = relaySession
@@ -144,41 +106,90 @@ class VlessDuplexHandler(
         }
     }
 
+    override fun channelInactive(ctx: ChannelHandlerContext) {
+        logger.info("channelInactive called")
+        phase = Phase.Closed
+        releaseHeaderBuffer()
+        connectFuture?.takeIf { it.isCancellable }?.cancel(false)
+        relaySession?.downstreamClosed()
+        frameCodec?.serverRelease()
+        super.channelInactive(ctx)
+    }
+
+    /** Pads the data of the target for a Vision client; everything else is written as it is. */
+    override fun write(ctx: ChannelHandlerContext, msg: Any, promise: ChannelPromise) {
+        val frameCodec = this@VlessDuplexHandler.frameCodec
+        if (msg !is ByteBuf
+            || phase != Phase.Relaying
+            || frameCodec == null
+            || !frameCodec.serverEncoder.encoding
+        ) {
+            super.write(ctx, msg, promise)
+            return
+        }
+
+        try {
+            val visionFrame = frameCodec.serverEncode(msg.nioBuffer()).transferToByteBuf()
+            val version = vlessVersion
+            val output = if (!sendVlessResponseHeader && version != null) {
+                ctx.alloc().compositeBuffer(2).apply {
+                    addComponent(true, VlessResponseHeader.encode(version, allocator).transferToByteBuf())
+                    addComponent(true, visionFrame)
+                }
+            } else {
+                visionFrame
+            }
+            super.write(ctx, output, promise)
+            if (!sendVlessResponseHeader && vlessVersion != null) sendVlessResponseHeader = true
+            // The frames above were encrypted synchronously, so what follows may leave the outer TLS layer.
+            if (!directWriteSwitched
+                && !frameCodec.serverEncoder.encoding
+                && frameCodec.serverEncoder.supportDirectRelay == true
+            ) {
+                directWriteSwitched = true
+                tlsOuterBypass.stopEncrypting()
+            }
+        } finally {
+            msg.release()
+        }
+    }
+
     private fun onHeaderBytes(ctx: ChannelHandlerContext, msg: ByteBuf) {
-        val buffer = headerBuffer ?: ctx.alloc().buffer().also { headerBuffer = it }
-        buffer.writeBytes(msg)
+        val headBuf = headerBuf ?: ctx.alloc().buffer().also { headerBuf = it }
+        headBuf.writeBytes(msg)
         msg.release()
 
-        val bytes = ByteArray(buffer.readableBytes())
-        buffer.getBytes(buffer.readerIndex(), bytes)
         val result = try {
-            VlessRequestParser.parse(bytes)
-        } catch (failure: VlessProtocolException) {
-            rejectHeader(ctx, "invalid VLESS request: ${failure.message}")
+            VlessRequestParser.parse(headBuf.nioBuffer())
+        } catch (ex: Exception) {
+            rejectHeader(ctx, "invalid VLESS request: ${ex.message}")
             return
         }
 
         when (result) {
-            is VlessParseResult.NeedMoreData -> {
-                if (buffer.readableBytes() > MAX_HEADER_BYTES) {
-                    rejectHeader(ctx, "VLESS request header exceeds $MAX_HEADER_BYTES bytes")
-                }
-            }
+            is VlessParseResult.NeedMoreData -> Unit
 
             is VlessParseResult.Complete -> {
-                val target = "${result.header.host}:${result.header.port}"
+                val vlessHeader = result.header
+                val target = "${vlessHeader.host}:${vlessHeader.port}"
                 ctx.channel().attr(TARGET_KEY).set(target)
                 logger = LoggerFactory.getLogger("VlessHandler#${ctx.channel().attr(CONNECTION_NUM_KEY).get()}#$target")
-                logger.info("vless parse received: $result, uuid = ${String(result.header.uuid)}")
-                val rejection = flowPolicy.check(result.header)
+                logger.info("vless parse received: $result")
+                val rejection = flowPolicy.check(vlessHeader)
                 if (rejection != null) {
                     rejectHeader(ctx, rejection)
                     return
                 }
-                vlessRequestHeader = result.header
-                releaseHeaderBuffer()
-                val initialPayload = Unpooled.wrappedBuffer(bytes, result.consumed, bytes.size - result.consumed)
-                startRelay(ctx, result.header, initialPayload)
+                vlessVersion = vlessHeader.version
+                val initialPayload = headBuf.retainedSlice(
+                    headBuf.readerIndex() + result.consumed,
+                    headBuf.readableBytes() - result.consumed,
+                )
+                try {
+                    startRelay(ctx, vlessHeader, initialPayload)
+                } finally {
+                    releaseHeaderBuffer()
+                }
             }
         }
     }
@@ -193,13 +204,15 @@ class VlessDuplexHandler(
             relay.enqueueDownstreamBytes(bytes)
             return
         }
-        val raw = ByteBufUtil.getBytes(bytes)
-        bytes.release()
-        val content = frameCodec.decode(raw)
-        relay.enqueueDownstreamBytes(Unpooled.wrappedBuffer(content))
-        if (!directReadSwitched && frameCodec.decoder.directRelay) {
-            directReadSwitched = true
-            tlsOuterBypass.stopDecrypting()
+        try {
+            val content = frameCodec.decode(bytes.nioBuffer())
+            relay.enqueueDownstreamBytes(content.transferToByteBuf())
+            if (!directReadSwitched && frameCodec.decoder.directRelay) {
+                directReadSwitched = true
+                tlsOuterBypass.stopDecrypting()
+            }
+        } finally {
+            bytes.release()
         }
     }
 
@@ -210,7 +223,13 @@ class VlessDuplexHandler(
         relaySession = relay
 
         if (header.decodedAddons.isVision) {
-            frameCodec = VisionFrameCodec(header.uuid, visionPaddingPolicy)
+            // allocate new uuid, headerBuf will release which owned uuid after start relay.
+            // the new allocated uuid ownship will transfer to vision frame codec
+            val uuid = allocator.allocate(header.uuid.remaining()).bufferApply {
+                put(header.uuid)
+                rewind()
+            }
+            frameCodec = VisionFrameCodec(uuid, allocator, visionPaddingPolicy)
         }
 
         // Do not read client data until the target is connected and able to accept writes.
@@ -243,7 +262,7 @@ class VlessDuplexHandler(
     }
 
     private fun releaseHeaderBuffer() {
-        headerBuffer?.release()
-        headerBuffer = null
+        headerBuf?.release()
+        headerBuf = null
     }
 }

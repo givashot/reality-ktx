@@ -8,7 +8,9 @@ internal class TlsStateMachine(initialState: TlsState = TlsState.AwaitClientHell
 
     private var state: TlsState = initialState
 
-    /** True once we sent KeyUpdate(update_requested) and the peer has not yet answered with its own KeyUpdate. */
+    /**
+     * True once we sent KeyUpdate(update_requested) and the peer has not yet answered with its own KeyUpdate.
+     */
     private var awaitingPeerKeyUpdate = false
 
     val closed: Boolean get() = state is TlsState.Closed
@@ -22,7 +24,9 @@ internal class TlsStateMachine(initialState: TlsState = TlsState.AwaitClientHell
         if (next is TlsState.Closed) awaitingPeerKeyUpdate = false
     }
 
-    /** Checks that a handshake message of [type] is the one the current state allows. Never touches the bytes. */
+    /**
+     * Checks that a handshake message of [type] is the one the current state allows. Never touches the bytes.
+     */
     fun requireHandshakeType(type: Int) {
         val expected = when (state) {
             TlsState.AwaitClientHello -> TLS_HANDSHAKE_CONTENT_TYPE_CLIENT_HELLO
@@ -33,7 +37,9 @@ internal class TlsStateMachine(initialState: TlsState = TlsState.AwaitClientHell
         if (type != expected) throw UnexpectedHandshakeTypeException(expected, type)
     }
 
-    /** Sending is allowed once established; we do not stack a second request while one is still unanswered. */
+    /**
+     * Sending is allowed once established; we do not stack a second request while one is still unanswered.
+     */
     fun canSendKeyUpdate(requestPeer: Boolean): Boolean =
         state == TlsState.Established && !(requestPeer && awaitingPeerKeyUpdate)
 
@@ -42,7 +48,9 @@ internal class TlsStateMachine(initialState: TlsState = TlsState.AwaitClientHell
         if (requestPeer) awaitingPeerKeyUpdate = true
     }
 
-    /** Any KeyUpdate from the peer settles a pending request; [updateRequested] decides whether we must answer. */
+    /**
+     * Any KeyUpdate from the peer settles a pending request; [updateRequested] decides whether we must answer.
+     */
     fun onKeyUpdateReceived(updateRequested: Boolean): KeyUpdateAction {
         check(state == TlsState.Established) { "KeyUpdate not allowed in state $state" }
         awaitingPeerKeyUpdate = false

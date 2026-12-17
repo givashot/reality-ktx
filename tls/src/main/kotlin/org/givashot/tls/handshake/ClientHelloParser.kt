@@ -2,96 +2,88 @@ package org.givashot.tls.handshake
 
 import org.givashot.tls.connection.DecodeErrorException
 import org.givashot.tls.constant.TLS_HANDSHAKE_CONTENT_TYPE_CLIENT_HELLO
-import org.givashot.tls.constant.TLS_HANDSHAKE_HEADER_LENGTH
-import org.givashot.tls.constant.TLS_HANDSHAKE_MAX_CLIENT_HELLO_LENGTH
+import org.givashot.tls.ext.read2Slice
+import org.givashot.tls.ext.readUint16
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
-object ClientHelloParser {
-    fun parse(message: HandshakeMessage): ClientHello {
-        if (message.type != TLS_HANDSHAKE_CONTENT_TYPE_CLIENT_HELLO) {
-            throw DecodeErrorException("Handshake message is not a ClientHello: type=${message.type}")
-        }
-        if (message.encodedBytes.size > TLS_HANDSHAKE_MAX_CLIENT_HELLO_LENGTH) {
-            throw DecodeErrorException(
-                "ClientHello size ${message.encodedBytes.size} exceeds limit $TLS_HANDSHAKE_MAX_CLIENT_HELLO_LENGTH"
-            )
-        }
-        val body = message.body
-        // legacy_version (2) + random (32) + session_id_len (1)
-        if (body.size < 35) throw DecodeErrorException("ClientHello is truncated")
-
-        var offset = 0
-        val legacyVersion = readUint16(body, offset)
-        offset += 2
-
-        val random = body.copyOfRange(offset, offset + 32)
-        offset += 32
-
-        val sessionIdLen = body[offset++].toInt() and 0xFF
-        if (sessionIdLen > 32) throw DecodeErrorException("ClientHello session ID is too large")
-        val sessionIdOffset = offset
-        if (offset + sessionIdLen > body.size) throw DecodeErrorException("ClientHello session ID is truncated")
-        val sessionId = body.copyOfRange(offset, offset + sessionIdLen)
-        offset += sessionIdLen
-
-        if (offset + 2 > body.size) throw DecodeErrorException("ClientHello cipher_suites length is truncated")
-        val cipherSuitesByteLen = readUint16(body, offset)
-        offset += 2
-        if (cipherSuitesByteLen < 2 || cipherSuitesByteLen % 2 != 0) {
-            throw DecodeErrorException("ClientHello cipher_suites length is invalid: $cipherSuitesByteLen")
-        }
-        if (offset + cipherSuitesByteLen > body.size) throw DecodeErrorException("ClientHello cipher_suites is truncated")
-        val cipherSuites = IntArray(cipherSuitesByteLen / 2) { i ->
-            readUint16(body, offset + i * 2)
-        }
-        offset += cipherSuitesByteLen
-
-        if (offset + 1 > body.size) throw DecodeErrorException("ClientHello compression_methods length is truncated")
-        val compressionLen = body[offset++].toInt() and 0xFF
-        if (compressionLen < 1) {
-            throw DecodeErrorException("ClientHello compression_methods length is invalid: $compressionLen")
-        }
-        if (offset + compressionLen > body.size) {
-            throw DecodeErrorException("ClientHello compression_methods is truncated")
-        }
-        val compressionMethods = body.copyOfRange(offset, offset + compressionLen)
-        offset += compressionLen
-
-        val extensions = LinkedHashMap<Int, ByteArray>()
-        if (offset < body.size) {
-            if (offset + 2 > body.size) throw DecodeErrorException("ClientHello extensions length is truncated")
-            val extensionsLen = readUint16(body, offset)
-            offset += 2
-            if (offset + extensionsLen != body.size) {
-                throw DecodeErrorException("ClientHello extensions length mismatch")
-            }
-            while (offset < body.size) {
-                if (offset + 4 > body.size) throw DecodeErrorException("ClientHello extension header is truncated")
-                val extType = readUint16(body, offset)
-                val extLen = readUint16(body, offset + 2)
-                offset += 4
-                if (offset + extLen > body.size) throw DecodeErrorException("ClientHello extension is truncated")
-                if (extensions.containsKey(extType)) {
-                    throw DecodeErrorException("Duplicate ClientHello extension: $extType")
-                }
-                extensions[extType] = body.copyOfRange(offset, offset + extLen)
-                offset += extLen
-            }
-        }
-
-        return ClientHello(
-            legacyVersion = legacyVersion,
-            random = random,
-            sessionId = sessionId,
-            cipherSuites = cipherSuites,
-            compressionMethods = compressionMethods,
-            extensions = extensions,
-            handshakeAndBody = message.encodedBytes,
-            sessionIdOffsetBaseHandshake = TLS_HANDSHAKE_HEADER_LENGTH + sessionIdOffset,
-        )
-    }
-
-    private fun readUint16(bytes: ByteArray, offset: Int): Int =
-        ((bytes[offset].toInt() and 0xFF) shl 8) or (bytes[offset + 1].toInt() and 0xFF)
+private fun ByteBuffer.requireRemaining(length: Int, field: String) {
+    if (remaining() < length) throw DecodeErrorException("ClientHello $field is truncated")
 }
 
-fun HandshakeMessage.parseClientHello(): ClientHello = ClientHelloParser.parse(this)
+private fun ByteBuffer.readUint8(field: String): Int {
+    requireRemaining(1, field)
+    return get().toInt() and 0xFF
+}
+
+private fun ByteBuffer.readUint16(field: String): Int {
+    requireRemaining(2, field)
+    return readUint16()
+}
+
+private fun ByteBuffer.read2Slice(length: Int, field: String): ByteBuffer {
+    requireRemaining(length, field)
+    return read2Slice(length).order(ByteOrder.BIG_ENDIAN)
+}
+
+/**
+ * Parse to ClientHello on the receiver [HandshakeMessage],
+ * Ownship of the HandshakeMessage's encodeMessage will transfer to ClientHello after parse
+ *
+ * @return the client hello
+ * @throws DecodeErrorException
+ */
+fun HandshakeMessage.parse2ClientHello(): ClientHelloP {
+    if (type != TLS_HANDSHAKE_CONTENT_TYPE_CLIENT_HELLO) {
+        throw DecodeErrorException("Handshake message is not a ClientHello: type=$type")
+    }
+
+    val body = body.order(ByteOrder.BIG_ENDIAN)
+    if (body.remaining() < 35) {
+        throw DecodeErrorException("ClientHello is truncated")
+    }
+    val legacyVersion = body.readUint16("legacy_version")
+
+    val random = body.read2Slice(32, "random")
+
+    val sessionIdLen = body.readUint8("session ID length")
+    if (sessionIdLen > 32) throw DecodeErrorException("ClientHello session ID is too large")
+    val sessionId = body.read2Slice(sessionIdLen, "session ID")
+
+    val cipherSuitesByteLen = body.readUint16("cipher_suites length")
+    if (cipherSuitesByteLen < 2 || cipherSuitesByteLen % 2 != 0) {
+        throw DecodeErrorException("ClientHello cipher_suites length is invalid: $cipherSuitesByteLen")
+    }
+    body.requireRemaining(cipherSuitesByteLen, "cipher_suites")
+    val cipherSuitesBuffer = body.read2Slice(cipherSuitesByteLen, "cipher_suites")
+    val cipherSuites = IntArray(cipherSuitesByteLen / 2) { cipherSuitesBuffer.readUint16("cipher_suites") }
+
+    val compressionLen = body.readUint8("compression_methods length")
+    if (compressionLen < 1) throw DecodeErrorException("ClientHello compression_methods length is invalid: $compressionLen")
+    val compressionMethods = body.read2Slice(compressionLen, "compression_methods")
+
+    val extensions = LinkedHashMap<Int, ByteBuffer>()
+    if (body.hasRemaining()) {
+        val extensionsLen = body.readUint16("extensions length")
+        if (extensionsLen != body.remaining()) throw DecodeErrorException("ClientHello extensions length mismatch")
+        val extensionsBuffer = body.read2Slice(extensionsLen, "extensions")
+        while (extensionsBuffer.hasRemaining()) {
+            val extType = extensionsBuffer.readUint16("extension header")
+            val extLen = extensionsBuffer.readUint16("extension header")
+            if (extensions.containsKey(extType)) {
+                throw DecodeErrorException("Duplicate ClientHello extension: $extType")
+            }
+            extensions[extType] = extensionsBuffer.read2Slice(extLen, "extension")
+        }
+    }
+
+    return ClientHelloP(
+        legacyVersion = legacyVersion,
+        random = random,
+        sessionId = sessionId,
+        cipherSuites = cipherSuites,
+        compressionMethods = compressionMethods,
+        extensions = extensions,
+        encodedMessage = encodedMessage
+    )
+}
