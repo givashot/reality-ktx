@@ -285,7 +285,7 @@ class RealityTlsConnectionHandler(
     }
 
     private fun switchToFallback(ctx: ChannelHandlerContext, reason: String, cause: Throwable? = null) {
-        if (switchedToFallback || authenticated) return
+        if (switchedToFallback || authenticated || !ctx.channel().isActive) return
         switchedToFallback = true
         tlsConnection.close(cause)
         logger.warn("switching unauthenticated connection to fallback: $reason", cause)

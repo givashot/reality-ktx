@@ -31,7 +31,8 @@ class FallbackDownstreamInboundHandler(
     var connectFuture: ChannelFuture? = null
 
     override fun handlerAdded(ctx: ChannelHandlerContext) {
-        ctx.channel().setOption(
+        val downstreamChannel = ctx.channel()
+        downstreamChannel.setOption(
             ChannelOption.WRITE_BUFFER_WATER_MARK,
             WriteBufferWaterMark(
                 fallbackBufferConfig.nettyWriteLowBufferMark,
@@ -39,8 +40,7 @@ class FallbackDownstreamInboundHandler(
             )
         )
         val logTarget = "${upstreamHost.shortenLogHost()}:$upstreamPort"
-        val logTagPrefix = "#${ctx.channel().attr(CONNECTION_NUM_KEY).get()}#$logTarget"
-        val downstreamChannel = ctx.channel()
+        val logTagPrefix = "#${downstreamChannel.attr(CONNECTION_NUM_KEY).get()}#$logTarget"
         val tcpRelaySession = relaySessionFactory.newRelaySession(logTagPrefix, downstreamChannel)
         this.tcpRelaySession = tcpRelaySession
 
@@ -48,9 +48,13 @@ class FallbackDownstreamInboundHandler(
             tcpRelaySession.enqueueDownstreamBytes(initialBytes)
         }
         connectFuture = UpstreamChannelConnector.connect(
-            ctx.channel().eventLoop(),
+            downstreamChannel.eventLoop(),
             object : ChannelInitializer<SocketChannel>() {
                 override fun initChannel(upstreamChannel: SocketChannel) {
+                    if (!downstreamChannel.isActive) {
+                        upstreamChannel.close()
+                        return
+                    }
                     upstreamChannel.attr(CONNECTION_NUM_KEY).set(downstreamChannel.attr(CONNECTION_NUM_KEY).get())
                     upstreamChannel.attr(LOG_TARGET_KEY).set(downstreamChannel.attr(LOG_TARGET_KEY).get())
                     upstreamChannel.pipeline().addLast(LoggerHandler("up"))

@@ -74,9 +74,17 @@ class LoggerHandler(private val streamName: String) : ChannelDuplexHandler() {
     }
 
     override fun channelInactive(ctx: ChannelHandlerContext?) {
-        val curTime = System.currentTimeMillis()
-        val avgBytesReadPerSec = inboundBytesLen * 1000 / (curTime - initTime)
-        val avgBytesWritePerSec = outboundBytesLen * 1000 / (curTime - initTime)
+        val timeDiff = System.currentTimeMillis() - initTime
+        val avgBytesReadPerSec = if (timeDiff > 0 ) {
+            inboundBytesLen * 1000 / timeDiff
+        } else {
+            0
+        }
+        val avgBytesWritePerSec = if (timeDiff > 0 ) {
+            outboundBytesLen * 1000 / timeDiff
+        } else {
+            0
+        }
         logger.info(
             "$streamName channel inactivated, total read ${inboundBytesLen.formatBytesSize()}, " +
                     "total write ${outboundBytesLen.formatBytesSize()}, " +

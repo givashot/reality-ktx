@@ -247,6 +247,10 @@ class VlessDuplexHandler(
             downstreamChannel.eventLoop(),
             object : ChannelInitializer<SocketChannel>() {
                 override fun initChannel(upstreamChannel: SocketChannel) {
+                    if (!downstreamChannel.isActive) {
+                        upstreamChannel.close()
+                        return
+                    }
                     upstreamChannel.attr(CONNECTION_NUM_KEY).set(downstreamChannel.attr(CONNECTION_NUM_KEY).get())
                     upstreamChannel.attr(LOG_TARGET_KEY).set(downstreamChannel.attr(LOG_TARGET_KEY).get())
                     upstreamChannel.pipeline().addLast(LoggerHandler("up"))
