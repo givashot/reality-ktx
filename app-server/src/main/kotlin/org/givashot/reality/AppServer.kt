@@ -66,7 +66,11 @@ fun main() {
                     )
                     ch.pipeline().addLast(
                         VlessDuplexHandler::class.java.simpleName,
-                        VlessDuplexHandler(tlsOuterBypass = tlsConnectionHandler, relaySessionFactory = proxyRelaySessionFactory)
+                        VlessDuplexHandler(
+                            tlsOuterBypass = tlsConnectionHandler,
+                            relaySessionFactory = proxyRelaySessionFactory,
+                            proxyBufferConfig = appConfig.server.buffer.proxy
+                        )
                     )
                 }
             })

@@ -7,9 +7,9 @@ import java.nio.file.StandardOpenOption
 
 fun main() {
     exportConnectionLogs(
-        13,
-        Path.of("D:\\IdeaProjects\\reality-ktx\\speed-log.txt"),
-        Path.of("D:\\IdeaProjects\\reality-ktx\\speed-log-13.txt"),
+        18,
+        Path.of("D:\\IdeaProjects\\reality-ktx\\info-0.log"),
+        Path.of("D:\\IdeaProjects\\reality-ktx\\speed-log-18.log"),
     )
 }
 
@@ -25,7 +25,7 @@ fun exportConnectionLogs(connNum: Long, srcLogFile: Path, dstLogFile: Path) {
             while (true) {
                 val line = reader.readLine() ?: break
                 if (line.contains("#$connNum#") ||
-                    line.contains("connectionNum = #$connNum")
+                    line.endsWith("connectionNum = #$connNum")
                 ) {
                     writer.write(line)
                     writer.newLine()

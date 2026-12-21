@@ -64,8 +64,8 @@ class FallbackDownstreamInboundHandler(
             upstreamHost,
             upstreamPort,
             connectTimeoutMillis,
-            1 shl 12,
-            1 shl 14
+            fallbackBufferConfig.nettyWriteLowBufferMark,
+            fallbackBufferConfig.nettyWriteHighBufferMark
         ).addListener { future ->
             if (!future.isSuccess) {
                 tcpRelaySession.failed(
