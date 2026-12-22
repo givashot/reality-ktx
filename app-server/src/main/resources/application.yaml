@@ -1,4 +1,0 @@
-# 应用配置
-app:
-  profiles:
-    active: "test"

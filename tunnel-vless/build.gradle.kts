@@ -12,7 +12,7 @@ repositories {
 dependencies {
     implementation(project(":tls"))
     // Source: https://mvnrepository.com/artifact/org.bouncycastle/bctls-jdk18on
-    implementation(libs.slf4jApi)
+    compileOnly(libs.slf4jApi)
 }
 
 kotlin {
