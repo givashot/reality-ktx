@@ -8,10 +8,6 @@ plugins {
 group = "org.givashot"
 version = "unspecified"
 
-repositories {
-    mavenCentral()
-}
-
 dependencies {
     implementation(project(":reality-vless-vision"))
     implementation(project(":utils"))
@@ -26,10 +22,6 @@ dependencies {
     implementation(libs.rabbitmqClient)
     implementation(libs.jacksonDatabind)
     implementation(libs.caffeine)
-}
-
-kotlin {
-    jvmToolchain(25)
 }
 
 application {

@@ -11,15 +11,16 @@ import org.givashot.defaultserver.config.UserPanelConfig
 import org.givashot.defaultserver.const.*
 import org.givashot.reality.service.ProxyPolicy
 import org.givashot.reality.service.UserPanelService
-import org.givashot.utils.concurrent.globalIoExecutor
 import org.slf4j.LoggerFactory
+import java.util.concurrent.ExecutorService
 
 class DefaultUserPanelService(
     private val nodeId: String,
     private val config: UserPanelConfig,
+    private val ioExecutor: ExecutorService,
 ) : UserPanelService<String>, AutoCloseable {
 
-    private val logger = LoggerFactory.getLogger("DefaultUserPanelService")
+    private val logger = LoggerFactory.getLogger(DefaultUserPanelService::class.java)
     private val objectMapper = ObjectMapper()
 
     private val uuidPolicyMap = Caffeine.newBuilder()
@@ -29,13 +30,17 @@ class DefaultUserPanelService(
     private val redisConnection: StatefulRedisConnection<String, String> = redisClient.connect()
     private val mqConnection: Connection = ConnectionFactory().apply {
         setUri(config.mq.url)
+        setSharedExecutor(ioExecutor)
     }.newConnection()
     private val publisherChannel: Channel = mqConnection.createChannel()
     private val consumerChannel: Channel = mqConnection.createChannel()
-    private val publishLock = Any()
 
     // 64 KiB/s
     private val proxyPolicyWhenInit = ProxyPolicy.Limited(1 shl 16, 1 shl 16)
+
+    private val tlsTrafficEventMap = ThreadLocal.withInitial {
+        mutableMapOf<String, Any>()
+    }
 
     init {
         publisherChannel.queueDeclare(TRAFFIC_EVENT_QUEUE, true, false, false, null)
@@ -49,15 +54,17 @@ class DefaultUserPanelService(
         }
     }
 
-    override fun trafficEvent(event: Map<String, Any>) {
-        globalIoExecutor.execute {
+    override fun asyncTrafficEvent(mapApplyBlock: MutableMap<String, Any>.() -> Unit) {
+        ioExecutor.execute {
+            val event = tlsTrafficEventMap.get().apply {
+                mapApplyBlock()
+            }
             runCatching {
                 val payload = objectMapper.writeValueAsBytes(event)
-                logger.atDebug().log { "traffic event: $event" }
-                synchronized(publishLock) {
+                synchronized(publisherChannel) {
                     publisherChannel.basicPublish("", TRAFFIC_EVENT_QUEUE, null, payload)
                 }
-                logger.atDebug().log { "publish traffic event success" }
+                logger.atDebug().log { "traffic event: $event" }
             }.onFailure { error ->
                 logger.warn("Failed to publish traffic event", error)
             }
@@ -65,10 +72,10 @@ class DefaultUserPanelService(
     }
 
     private fun String.asyncQueryPolicy() {
-        globalIoExecutor.execute {
+        ioExecutor.execute {
             runCatching {
                 val value = redisConnection.sync().get(redisUUidProxyPolicyKey())
-                logger.debug("async query policy called with $this, query result = $value")
+                logger.atDebug().log { "async query proxy policy with $this, result = $value" }
                 val policy = value?.toLongOrNull()?.toProxyPolicy() ?: ProxyPolicy.Blocked
                 uuidPolicyMap.put(this, policy)
             }.onFailure { error ->

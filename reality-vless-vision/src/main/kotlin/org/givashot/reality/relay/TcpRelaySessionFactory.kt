@@ -5,7 +5,7 @@ import org.givashot.reality.config.Buffer
 import java.util.concurrent.atomic.AtomicLong
 
 class TcpRelaySessionFactory(
-    private val proxyBufferConfig: Buffer.Config
+    private val bufferConfig: Buffer.Config
 ) {
 
     private val globalCacheSize = AtomicLong(0)
@@ -13,10 +13,10 @@ class TcpRelaySessionFactory(
     fun newRelaySession(logTagPrefix: String, downstream: Channel): TcpRelaySession {
         return TcpRelaySession(
             logTagPrefix, downstream,
-            proxyBufferConfig.relayReadLowBufferMark,
-            proxyBufferConfig.relayReadHighBufferMark,
+            bufferConfig.relayReadLowBufferMark,
+            bufferConfig.relayReadHighBufferMark,
             globalCacheSize,
-            proxyBufferConfig.relayGlobalMaxReadBufferSize
+            bufferConfig.relayGlobalMaxReadBufferSize
         )
     }
 

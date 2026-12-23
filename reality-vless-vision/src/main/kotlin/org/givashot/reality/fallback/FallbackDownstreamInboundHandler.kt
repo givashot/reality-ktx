@@ -9,6 +9,8 @@ import org.givashot.reality.config.Buffer
 import org.givashot.reality.config.FallbackDest
 import org.givashot.reality.ext.shortenLogHost
 import org.givashot.reality.handler.LoggerHandler
+import org.givashot.reality.handler.LoggerHandler.STREAM_DIRECTION_KEY
+import org.givashot.reality.handler.TrafficCountHandler
 import org.givashot.reality.handler.VlessDuplexHandler.Companion.LOG_TARGET_KEY
 import org.givashot.reality.relay.RelayUpstreamInboundHandler
 import org.givashot.reality.relay.TcpRelaySession
@@ -57,7 +59,9 @@ class FallbackDownstreamInboundHandler(
                     }
                     upstreamChannel.attr(CONNECTION_NUM_KEY).set(downstreamChannel.attr(CONNECTION_NUM_KEY).get())
                     upstreamChannel.attr(LOG_TARGET_KEY).set(downstreamChannel.attr(LOG_TARGET_KEY).get())
-                    upstreamChannel.pipeline().addLast(LoggerHandler("up"))
+                    upstreamChannel.attr(STREAM_DIRECTION_KEY).set("up")
+                    upstreamChannel.pipeline().addLast(TrafficCountHandler)
+                    upstreamChannel.pipeline().addLast(LoggerHandler)
                     upstreamChannel.pipeline().addLast(RelayUpstreamInboundHandler(tcpRelaySession))
                 }
             },

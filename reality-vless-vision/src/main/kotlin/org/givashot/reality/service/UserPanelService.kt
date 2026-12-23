@@ -8,7 +8,7 @@ const val TRAFFIC_EVENT_KEY_OUTBOUND_BYTES = "TRAFFIC_EVENT_KEY_OUTBOUND_BYTES"
 
 interface UserPanelService<T> {
     fun resolvePolicy(param: T): ProxyPolicy
-    fun trafficEvent(event: Map<String, Any>)
+    fun asyncTrafficEvent(mapApplyBlock: MutableMap<String, Any>.() -> Unit)
 }
 
 sealed interface ProxyPolicy {

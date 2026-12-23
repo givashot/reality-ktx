@@ -10,24 +10,31 @@ import org.givashot.defaultserver.config.ApplicationConfig
 import org.givashot.defaultserver.config.LoggingConfig
 import org.givashot.defaultserver.service.DefaultUserPanelService
 import org.givashot.reality.RealityServer
-import org.givashot.utils.concurrent.globalIoExecutor
+import org.givashot.utils.concurrent.ExecutorsLinkedBlockingQueue
 import org.slf4j.LoggerFactory
 import java.io.File
 import java.net.URI
+import java.util.concurrent.*
+import java.util.concurrent.atomic.AtomicInteger
 
 fun main(args: Array<String>) {
     val applicationConfig = loadApplicationConfig(args)
     configureLogging(applicationConfig.logging)
-    val logger = LoggerFactory.getLogger("DefaultRealityServer")
+    val logger = LoggerFactory.getLogger("org.givashot.defaultserver.DefaultRealityServerKt")
+    val ioExecutor = newIoExecutor()
     try {
-        val defaultUserPanelService = DefaultUserPanelService(applicationConfig.nodeId, applicationConfig.userPanel)
+        val defaultUserPanelService = DefaultUserPanelService(
+            applicationConfig.nodeId,
+            applicationConfig.userPanel,
+            ioExecutor
+        )
         val realityServer = RealityServer(applicationConfig.realityServer, defaultUserPanelService)
         realityServer.start()
     } catch (e: Exception) {
         logger.error(e.message, e)
         throw e
     } finally {
-        globalIoExecutor.shutdown()
+        ioExecutor.shutdown()
     }
 }
 
@@ -82,4 +89,33 @@ private fun String.toConfigFile(): File {
     if (!startsWith("file:")) return File(this)
     val uri = URI(this)
     return if (uri.isOpaque) File(removePrefix("file:")) else File(uri)
+}
+
+private fun newIoExecutor(): ExecutorService {
+    val ioNum = AtomicInteger()
+    val corePoolSize = 1
+    val maxPoolSize = Runtime.getRuntime().availableProcessors() * 5
+    val keepAliveTimeSeconds = 2
+    val maxQueueSize = maxPoolSize * (1 shl 8)
+    val workQueue = ExecutorsLinkedBlockingQueue(maxQueueSize)
+    val threadFactory = ThreadFactory { r: Runnable? ->
+        Thread(r, "g-io-" + ioNum.incrementAndGet())
+    }
+    val rejectedExecutionHandler = RejectedExecutionHandler { r: Runnable, executor: ThreadPoolExecutor ->
+        if (!executor.isShutdown && workQueue.size < maxQueueSize) {
+            executor.execute(r)
+        } else {
+            throw RejectedExecutionException("Task $r rejected from $executor")
+        }
+    }
+    return ThreadPoolExecutor(
+        corePoolSize,
+        maxPoolSize,
+        keepAliveTimeSeconds.toLong(), TimeUnit.SECONDS,
+        workQueue,
+        threadFactory,
+        rejectedExecutionHandler
+    ).also {
+        workQueue.executor = it
+    }
 }

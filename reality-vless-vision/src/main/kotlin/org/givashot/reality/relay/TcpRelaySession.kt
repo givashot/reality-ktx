@@ -2,6 +2,8 @@ package org.givashot.reality.relay
 
 import io.netty.buffer.ByteBuf
 import io.netty.channel.Channel
+import io.netty.handler.traffic.AbstractTrafficShapingHandler
+import io.netty.util.AttributeKey
 import org.slf4j.LoggerFactory
 import java.util.*
 import java.util.concurrent.atomic.AtomicLong
@@ -15,6 +17,11 @@ class TcpRelaySession internal constructor(
     private val maxGlobalCacheSize: Long,
 ) {
 
+    private companion object {
+        val READ_SUSPENDED: AttributeKey<Boolean?> =
+            AttributeKey.valueOf(AbstractTrafficShapingHandler::class.java.getName() + ".READ_SUSPENDED")
+    }
+
     private val logger = LoggerFactory.getLogger("$logTagPrefix#TcpRelaySession")
 
     private val downstreamPendingWrites = ArrayDeque<ByteBuf>()
@@ -22,6 +29,7 @@ class TcpRelaySession internal constructor(
     private var upstream: Channel? = null
     var closed: Boolean = false
         private set
+    var downstreamCachedInboundByteSize: Long = 0
 
     fun enqueueDownstreamBytes(bytes: ByteBuf) {
         if (!bytes.isReadable) {
@@ -157,7 +165,10 @@ class TcpRelaySession internal constructor(
         if (afterWritesLen <= lowReadBufferMark
             && globalCacheSize.addAndGet(0 - pendingSizeDrained) < maxGlobalCacheSize
         ) {
-            setAutoRead(true)
+            val readSuspended = attr(READ_SUSPENDED).get()
+            if (readSuspended != true) {
+                setAutoRead(true)
+            }
         }
     }
 
@@ -184,6 +195,7 @@ class TcpRelaySession internal constructor(
             pendingSize += it.readableBytes().toLong()
             true
         }
+        downstreamCachedInboundByteSize = pendingSize
         upstreamPendingWrites.removeIf {
             it.release()
             pendingSize += it.readableBytes().toLong()

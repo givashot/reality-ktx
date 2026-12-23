@@ -14,6 +14,7 @@ import org.givashot.reality.config.RealityServerConfig
 import org.givashot.reality.fallback.FallbackHandlerFactory
 import org.givashot.reality.fallback.FallbackHandshakeRecordModel
 import org.givashot.reality.handler.LoggerHandler
+import org.givashot.reality.handler.LoggerHandler.STREAM_DIRECTION_KEY
 import org.givashot.reality.handler.RealityTlsConnectionHandler
 import org.givashot.reality.handler.TrafficCountHandler
 import org.givashot.reality.handler.VlessDuplexHandler
@@ -27,7 +28,7 @@ class RealityServer(
     private val userPanelService: UserPanelService<String>
 ) {
 
-    private val logger = LoggerFactory.getLogger("RealityServer")
+    private val logger = LoggerFactory.getLogger(RealityServer::class.java)
 
     companion object {
         val CONNECTION_NUM_KEY: AttributeKey<Long> = AttributeKey.valueOf("CONNECTION_NUM_KEY")
@@ -54,12 +55,13 @@ class RealityServer(
                         val connNum = connectionNum.incrementAndGet()
                         logger.info("initChannel called with socket channel = $ch, connectionNum = #$connNum")
                         ch.pipeline().channel().attr(CONNECTION_NUM_KEY).set(connNum)
-                        ch.pipeline().addLast(TrafficCountHandler::class.java.simpleName, TrafficCountHandler())
+                        ch.pipeline().channel().attr(STREAM_DIRECTION_KEY).set("down")
+                        ch.pipeline().addLast(TrafficCountHandler::class.java.simpleName, TrafficCountHandler)
                         ch.pipeline().addLast(
                             IdleStateHandler::class.java.simpleName,
                             IdleStateHandler(0, 0, 60 * 5)
                         )
-                        ch.pipeline().addLast(LoggerHandler::class.java.simpleName, LoggerHandler("down"))
+                        ch.pipeline().addLast(LoggerHandler::class.java.simpleName, LoggerHandler)
                         val tlsConnectionHandler = RealityTlsConnectionHandler(
                             authenticator = authenticator,
                             handshakeRecordProfile = handshakeRecordProfile,

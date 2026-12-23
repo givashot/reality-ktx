@@ -6,14 +6,14 @@ import io.netty.channel.socket.SocketChannel
 import io.netty.handler.timeout.IdleStateEvent
 import io.netty.handler.traffic.ChannelTrafficShapingHandler
 import io.netty.util.AttributeKey
-import io.netty.util.ReferenceCountUtil
 import org.givashot.reality.RealityServer.Companion.CONNECTION_NUM_KEY
 import org.givashot.reality.buffer.NettyTlsByteBufAllocator
 import org.givashot.reality.buffer.transferToByteBuf
 import org.givashot.reality.config.Buffer
 import org.givashot.reality.ext.shortenLogHost
-import org.givashot.reality.handler.TrafficCountHandler.Companion.INBOUND_BYTES_KEY
-import org.givashot.reality.handler.TrafficCountHandler.Companion.OUTBOUND_BYTES_KEY
+import org.givashot.reality.handler.LoggerHandler.STREAM_DIRECTION_KEY
+import org.givashot.reality.handler.TrafficCountHandler.INBOUND_BYTES_KEY
+import org.givashot.reality.handler.TrafficCountHandler.OUTBOUND_BYTES_KEY
 import org.givashot.reality.relay.RelayUpstreamInboundHandler
 import org.givashot.reality.relay.TcpRelaySession
 import org.givashot.reality.relay.TcpRelaySessionFactory
@@ -49,9 +49,8 @@ class VlessDuplexHandler(
 ) : ChannelDuplexHandler() {
 
     companion object {
-        private const val DEFAULT_CONNECT_TIMEOUT_MILLIS = 5000
-
         val LOG_TARGET_KEY: AttributeKey<String> = AttributeKey.valueOf("LOG_TARGET_KEY")
+        private const val DEFAULT_CONNECT_TIMEOUT_MILLIS = 5000
     }
 
     private lateinit var logger: Logger
@@ -75,7 +74,7 @@ class VlessDuplexHandler(
 
     override fun channelRead(ctx: ChannelHandlerContext, msg: Any) {
         if (msg !is ByteBuf) {
-            ReferenceCountUtil.release(msg)
+            super.channelRead(ctx, msg)
             return
         }
         if (!::relaySession.isInitialized) {
@@ -106,12 +105,11 @@ class VlessDuplexHandler(
     }
 
     override fun exceptionCaught(ctx: ChannelHandlerContext, cause: Throwable) {
-        logger.error("exception caught called with msg: ${cause.message}", cause)
         val relay = relaySession
         if (::relaySession.isInitialized) {
             relay.failed("exception caught in vless handler", cause)
         } else {
-            logger.warn("vless connection failed before relay started", cause)
+            logger.error("exception caught", cause)
             ctx.close()
         }
     }
@@ -123,13 +121,16 @@ class VlessDuplexHandler(
             frameCodec.serverRelease()
             connectFuture.takeIf { it.isCancellable }?.cancel(false)
             if (targetConnected) {
-                userPanelService.trafficEvent(mutableMapOf<String, Any>().apply {
-                    put(TRAFFIC_EVENT_KEY_CONN_NUM, ctx.channel().attr(CONNECTION_NUM_KEY).get())
+                val connNum = ctx.channel().attr(CONNECTION_NUM_KEY).get()
+                val inboundBytes = ctx.channel().attr(INBOUND_BYTES_KEY).get() - relaySession.downstreamCachedInboundByteSize
+                val outboundBytes = ctx.channel().attr(OUTBOUND_BYTES_KEY).get()
+                userPanelService.asyncTrafficEvent {
+                    put(TRAFFIC_EVENT_KEY_CONN_NUM, connNum)
                     put(TRAFFIC_EVENT_KEY_UUID, uuidStr)
                     put(TRAFFIC_EVENT_KEY_TARGET, targetHost)
-                    put(TRAFFIC_EVENT_KEY_INBOUND_BYTES, ctx.channel().attr(INBOUND_BYTES_KEY).get())
-                    put(TRAFFIC_EVENT_KEY_OUTBOUND_BYTES, ctx.channel().attr(OUTBOUND_BYTES_KEY).get())
-                })
+                    put(TRAFFIC_EVENT_KEY_INBOUND_BYTES, inboundBytes)
+                    put(TRAFFIC_EVENT_KEY_OUTBOUND_BYTES, outboundBytes)
+                }
             }
         }
         super.channelInactive(ctx)
@@ -261,7 +262,9 @@ class VlessDuplexHandler(
                     }
                     upstreamChannel.attr(CONNECTION_NUM_KEY).set(downstreamChannel.attr(CONNECTION_NUM_KEY).get())
                     upstreamChannel.attr(LOG_TARGET_KEY).set(downstreamChannel.attr(LOG_TARGET_KEY).get())
-                    upstreamChannel.pipeline().addLast(LoggerHandler("up"))
+                    upstreamChannel.attr(STREAM_DIRECTION_KEY).set("up")
+                    upstreamChannel.pipeline().addLast(TrafficCountHandler)
+                    upstreamChannel.pipeline().addLast(LoggerHandler)
                     upstreamChannel.pipeline().addLast(RelayUpstreamInboundHandler(relaySession))
                     proxyPolicy.workToChanelIfLimited(upstreamChannel)
                 }

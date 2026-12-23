@@ -1,17 +1,11 @@
 plugins {
-    kotlin("jvm")
+    // Apply the shared build logic from a convention plugin.
+    // The shared code is located in `buildSrc/src/main/kotlin/kotlin-jvm.gradle.kts`.
+    id("buildsrc.convention.kotlin-jvm")
 }
 
 group = "org.givashot"
 version = "unspecified"
 
-repositories {
-    mavenCentral()
-}
-
 dependencies {
-}
-
-kotlin {
-    jvmToolchain(25)
 }
