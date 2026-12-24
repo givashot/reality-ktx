@@ -43,18 +43,18 @@ class DefaultUserPanelService(
     }
 
     init {
-        publisherChannel.queueDeclare(TRAFFIC_EVENT_QUEUE, true, false, false, null)
+        publisherChannel.queueDeclare(DATA_TRAFFIC_EVENT_QUEUE, true, false, false, null)
         registerUuidPolicyUpdateListener()
     }
 
-    override fun resolvePolicy(param: String): ProxyPolicy {
+    override fun resolveProxyPolicy(param: String): ProxyPolicy {
         return uuidPolicyMap.get(param) {
             param.asyncQueryPolicy()
             proxyPolicyWhenInit
         }
     }
 
-    override fun asyncTrafficEvent(mapApplyBlock: MutableMap<String, Any>.() -> Unit) {
+    override fun asyncDataTrafficEvent(mapApplyBlock: MutableMap<String, Any>.() -> Unit) {
         ioExecutor.execute {
             val event = tlsTrafficEventMap.get().apply {
                 mapApplyBlock()
@@ -62,7 +62,7 @@ class DefaultUserPanelService(
             runCatching {
                 val payload = objectMapper.writeValueAsBytes(event)
                 synchronized(publisherChannel) {
-                    publisherChannel.basicPublish("", TRAFFIC_EVENT_QUEUE, null, payload)
+                    publisherChannel.basicPublish("", DATA_TRAFFIC_EVENT_QUEUE, null, payload)
                 }
                 logger.atDebug().log { "traffic event: $event" }
             }.onFailure { error ->

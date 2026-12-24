@@ -124,7 +124,7 @@ class VlessDuplexHandler(
                 val connNum = ctx.channel().attr(CONNECTION_NUM_KEY).get()
                 val inboundBytes = ctx.channel().attr(INBOUND_BYTES_KEY).get() - relaySession.downstreamCachedInboundByteSize
                 val outboundBytes = ctx.channel().attr(OUTBOUND_BYTES_KEY).get()
-                userPanelService.asyncTrafficEvent {
+                userPanelService.asyncDataTrafficEvent {
                     put(TRAFFIC_EVENT_KEY_CONN_NUM, connNum)
                     put(TRAFFIC_EVENT_KEY_UUID, uuidStr)
                     put(TRAFFIC_EVENT_KEY_TARGET, targetHost)
@@ -193,7 +193,7 @@ class VlessDuplexHandler(
                 val logTagPrefix = "#${ctx.channel().attr(CONNECTION_NUM_KEY).get()}#$logTarget"
                 logger = LoggerFactory.getLogger("${logTagPrefix}#VlessHandler")
                 logger.info("vless header parsed: $result")
-                val proxyPolicy = userPanelService.resolvePolicy(uuidStr)
+                val proxyPolicy = userPanelService.resolveProxyPolicy(uuidStr)
                 val rejection = checkVlessHeader(vlessHeader, proxyPolicy)
                 if (rejection != null) {
                     rejectVlessHeader(ctx, rejection)

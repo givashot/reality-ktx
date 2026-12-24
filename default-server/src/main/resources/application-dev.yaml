@@ -32,4 +32,4 @@ user-panel:
   redis:
     url: "redis://default:dev123456@127.0.0.1:6379/0"
   mq:
-    url: "amqp://dev:dev123456@127.0.0.1:5672/%2F"
+    url: "amqp://dev:dev123456@127.0.0.1:5672/dev"
